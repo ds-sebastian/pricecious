@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - **Slashed runtime, bundle & test overhead:** Replaced LiteLLM, Playwright (runtime dependency), Prophet, pandas, numpy, CmdStan, and Recharts with direct HTTP/WebSocket clients, pure-Python math, and `uPlot`. Parallelized CDP setup/screenshot capture, single-pass WebP encoding, batched notification cooldown queries, added settings caching, and optimized pytest + Vitest execution (`vitest` `vmThreads`, session-scoped async DB fixtures).
-- **Dependencies & tooling updated to latest:** Python toolchain (`fastapi 0.166.0`, `starlette 1.10.0`, `sqlalchemy 2.1.10`, `apprise 2.4.0`, `granian 2.8.10`, `anyio 4.16.0`, `json-repair 0.64.10`, `pydantic-settings 2.16.4`), frontend toolchain (`vite 8.4.2`, `@tanstack/react-query 5.108.7`, `lucide-react 1.89.0`, `react 19.3.1`, `@biomejs/biome 2.6.10`, `uplot 1.6.32`, `vitest 5.1.2`), CI actions (`setup-uv@v10`, `cosign-installer@v4`, `setup-qemu-action@v4`), and pre-commit hooks (`v6.0.0`).
+- **Dependencies & tooling updated to latest:** Python toolchain (`fastapi 0.166.0`, `starlette 1.10.0`, `sqlalchemy 2.1.10`, `apprise 2.4.0`, `granian 2.8.10`, `anyio 4.16.0`, `json-repair 0.64.10`, `pydantic-settings 2.16.4`), frontend toolchain (`vite 8.4.2`, `@tanstack/react-query 5.108.7`, `lucide-react 1.89.0`, `react 19.3.1`, `@biomejs/biome 2.6.10`, `uplot 1.6.32`, `vitest 5.1.2`), CI actions (`setup-uv@v10.4.2`, `cosign-installer@v4.1.4`, `setup-qemu-action@v4`), and pre-commit hooks (`v6.0.0`).
 
 ### Security
 - SSRF protections validate resolved IPs across HTTP redirects and CDP WebSocket connections, plus cross-origin write protection middleware and signed `HttpOnly` session cookies.
