@@ -1,6 +1,6 @@
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v5.0.0
+    rev: v6.0.0
     hooks:
       - id: trailing-whitespace
       - id: end-of-file-fixer
@@ -22,6 +22,13 @@ repos:
         entry: uv run --locked ruff format
         language: system
         types: [python]
+        require_serial: true
+      - id: ty
+        name: ty type check
+        entry: uv run --locked ty check app/
+        language: system
+        types: [python]
+        pass_filenames: false
         require_serial: true
       - id: biome
         name: biome

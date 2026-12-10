@@ -8,10 +8,12 @@ import pytest
 from PIL import Image
 
 from app import scraper
+from app.config import reset_env
 from app.scraper import Capture, ScrapeError, browserless_url, content_problem
 from app.urls import UnresolvableHostError, UnsafeURLError
 
 BROWSERLESS_ENV = [
+    "BROWSERLESS_URL",
     "BROWSERLESS_TOKEN",
     "BROWSERLESS_BLOCK_ADS",
     "BROWSERLESS_STEALTH",
@@ -25,7 +27,13 @@ BROWSERLESS_ENV = [
 def env(monkeypatch):
     for name in BROWSERLESS_ENV:
         monkeypatch.delenv(name, raising=False)
-    return monkeypatch.setenv
+    reset_env()
+
+    def setenv(key: str, value: str) -> None:
+        monkeypatch.setenv(key, value)
+        reset_env()
+
+    return setenv
 
 
 def query(url):
@@ -97,18 +105,33 @@ async def test_discovery_failure_falls_back_to_base_url(monkeypatch):
 
 async def test_connection_error_does_not_leak_the_token(env, monkeypatch):
     env("BROWSERLESS_TOKEN", "super-secret")
-    playwright = MagicMock()
-    playwright.chromium.connect_over_cdp = AsyncMock(side_effect=Exception("401 Unauthorized token=super-secret"))
-    playwright.stop = AsyncMock()
-    monkeypatch.setattr(scraper, "async_playwright", lambda: MagicMock(start=AsyncMock(return_value=playwright)))
-    monkeypatch.setattr(scraper, "BROWSERLESS_URL", "ws://browserless:3000/chromium")
+    env("BROWSERLESS_URL", "ws://browserless:3000/chromium")
+    monkeypatch.setattr(
+        scraper.CDPClient,
+        "connect",
+        AsyncMock(side_effect=Exception("401 Unauthorized token=super-secret")),
+    )
 
     with pytest.raises(ScrapeError) as error:
         await scraper.start()
 
     assert "super-secret" not in str(error.value)
     assert "authentication was rejected" in str(error.value)
-    assert scraper._conn.browser is None
+    assert scraper._conn.client is None
+
+
+async def test_start_strips_headless_chrome_from_user_agent(env, monkeypatch):
+    env("BROWSERLESS_URL", "ws://browserless:3000/chromium")
+    fake_cdp = MagicMock()
+    fake_cdp.is_connected = True
+    fake_cdp.send = AsyncMock(return_value={"userAgent": "Mozilla/5.0 HeadlessChrome/136.0.0.0 Safari/537.36"})
+    fake_cdp.close = AsyncMock()
+    monkeypatch.setattr(scraper.CDPClient, "connect", AsyncMock(return_value=fake_cdp))
+    scraper._conn.client = None
+
+    await scraper.start()
+    assert scraper._conn.user_agent == "Mozilla/5.0 Chrome/136.0.0.0 Safari/537.36"
+    await scraper.stop()
 
 
 def image_bytes(image: Image.Image) -> bytes:
@@ -125,7 +148,6 @@ def test_content_checks(png):
     assert "blocked" in content_problem(png, "Please complete the captcha to continue")
     restricted = "Sorry, due to website restrictions we are unable to display the requested page."
     assert content_problem(png, restricted) == "The site blocked the page ('unable to display the requested page')"
-    # Long real pages mentioning a phrase are fine.
     assert content_problem(png, "captcha " + "word " * 200) is None
 
 
@@ -150,58 +172,38 @@ async def test_capture_gives_up_after_last_attempt(monkeypatch):
         await scraper.capture("https://example.com")
 
 
-async def guard(monkeypatch, error):
-    context = AsyncMock()
-    await scraper._guard_network(context)
-    validate = AsyncMock(side_effect=error)
+async def test_network_guard_quietly_skips_hosts_that_do_not_resolve(monkeypatch, caplog):
+    validate = AsyncMock(side_effect=UnresolvableHostError("Hostname could not be resolved: t.example"))
     monkeypatch.setattr(scraper, "validate_url_async", validate)
     monkeypatch.setattr(scraper.asyncio, "sleep", AsyncMock())
-    return context.route.await_args.args[1], validate
-
-
-async def request(guard_request, url):
-    route = AsyncMock()
-    route.request.url = url
-    await guard_request(route)
-    return route
-
-
-async def test_network_guard_quietly_skips_hosts_that_do_not_resolve(monkeypatch, caplog):
-    guard_request, validate = await guard(
-        monkeypatch, UnresolvableHostError("Hostname could not be resolved: t.example")
-    )
 
     with caplog.at_level(logging.WARNING, logger="app.scraper"):
-        route = await request(guard_request, "https://t.example/event?secret=1")
+        allowed = await scraper._check_request_url("https://t.example/event?secret=1", set(), "XHR")
 
-    route.abort.assert_awaited_once_with("blockedbyclient")
-    assert validate.await_count == 2  # one DNS retry
-    assert caplog.records == []  # usually a tracker on a DNS blocklist; not worth a warning
+    assert allowed is False
+    assert validate.await_count == 2
+    assert caplog.records == []
 
 
 async def test_network_guard_warns_once_per_private_origin(monkeypatch, caplog):
-    guard_request, _ = await guard(monkeypatch, UnsafeURLError("Private/internal addresses are not allowed: nas.lan"))
+    validate = AsyncMock(side_effect=UnsafeURLError("Private/internal addresses are not allowed: nas.lan"))
+    monkeypatch.setattr(scraper, "validate_url_async", validate)
+    reported: set[str] = set()
 
     with caplog.at_level(logging.WARNING, logger="app.scraper"):
         for secret in ("one", "two"):
-            route = await request(guard_request, f"http://nas.lan/admin?secret={secret}")
-            route.abort.assert_awaited_once_with("blockedbyclient")
+            assert await scraper._check_request_url(f"http://nas.lan/admin?secret={secret}", reported) is False
 
     assert [r.message for r in caplog.records] == [
         "Blocked browser request to http://nas.lan: Private/internal addresses are not allowed: nas.lan"
     ]
 
 
-async def test_network_guard_allows_public_requests(monkeypatch):
-    context = AsyncMock()
-    await scraper._guard_network(context)
-    guard_request = context.route.await_args.args[1]
-    route = AsyncMock()
-    route.request.url = "https://cdn.example.com/app.js"
-
-    await guard_request(route)
-
-    route.continue_.assert_awaited_once()
+async def test_network_guard_blocks_trackers_fonts_media_and_allows_public():
+    assert await scraper._check_request_url("https://cdn.example.com/font.woff2", set(), "Font") is False
+    assert await scraper._check_request_url("https://cdn.example.com/vid.mp4", set(), "Media") is False
+    assert await scraper._check_request_url("https://www.google-analytics.com/g/collect", set(), "XHR") is False
+    assert await scraper._check_request_url("https://cdn.example.com/app.js", set(), "Script") is True
 
 
 @pytest.mark.parametrize(

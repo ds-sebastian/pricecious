@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-10
+
+### Added
+- **Multi-tier extraction pipeline:** HTTP structured extraction (`httpx` + `selectolax` for `JSON-LD`, OpenGraph, Microdata, CSS selectors, and conditional `ETag`/`Last-Modified` requests) → direct Browserless Chrome DevTools Protocol rendering over WebSockets (`app/cdp.py`) → direct HTTP Vision AI adapters with native JSON Schema structured output (`app/ai.py`). Per-item `extraction_mode` (`auto`, `http`, `browser`, `vision`) and `last_extraction_method` tracking.
+- **Zero-DB SQLite default:** Runs out of the box with `sqlite+aiosqlite:///data/pricecious.db` in WAL mode alongside full PostgreSQL (`asyncpg`) support.
+- **Pure-Python forecasting & sale insights:** Built-in damped Holt linear-trend forecasting with weekly seasonality and `compute_sale_insights` (`median_price`, `typical_sale_price`, `sale_frequency_days`, `drop_probability_30d`) in `app/forecast.py`.
+- **Product Groups & normalized tags:** Group multi-store listings for the same product (`products` table + UI) to track cross-store lowest prices in a unified currency, backed by normalized `tags` / `item_tags` tables.
+- **Multi-currency live FX normalization:** Daily ECB/Frankfurter exchange rates (`app/fx.py`, `/api/fx-rates`) with automatic currency conversion on the Compare page.
+- **Real-time & feed endpoints:** Server-Sent Events live check progress (`GET /api/events`), Atom syndication feed (`GET /feed.xml`), Prometheus exposition metrics (`GET /metrics`), and JSON/CSV backup & restore (`GET /api/export`, `POST /api/import`).
+- **Interactive screenshots & visual cropping:** WebP screenshots and 480px thumbnails with drag-to-select normalized `crop_box` regions and lazy historical reading snapshots.
+- **Notifications & delivery log:** Persistent `notification_logs`, per-profile cooldowns, below-median triggers, error alerts, default-profile selection, and optional screenshot attachments.
+- **Optional authentication & PWA:** Dashboard login gate (`PRICECIOUS_AUTH_PASSWORD`), static API keys (`PRICECIOUS_API_KEY`), reverse-proxy SSO (`PRICECIOUS_TRUSTED_AUTH_HEADER`), Fernet at-rest encryption (`PRICECIOUS_SECRET_KEY`), and PWA Web Share Target (`manifest.webmanifest`).
+- **TypeScript + uPlot + Vitest frontend:** Strict TypeScript frontend using React Query, route code-splitting (`React.lazy`), OpenAPI-generated schema types (`openapi-typescript`), interactive `uPlot` charts, and updated light/dark screenshots (including Settings).
+
+### Changed
+- **Slashed runtime, bundle & test overhead:** Replaced LiteLLM, Playwright (runtime dependency), Prophet, pandas, numpy, CmdStan, and Recharts with direct HTTP/WebSocket clients, pure-Python math, and `uPlot`. Parallelized CDP setup/screenshot capture, single-pass WebP encoding, batched notification cooldown queries, added settings caching, and optimized pytest + Vitest execution (`vitest` `vmThreads`, session-scoped async DB fixtures).
+- **Dependencies & tooling updated to latest:** Python toolchain (`fastapi 0.166.0`, `starlette 1.10.0`, `sqlalchemy 2.1.10`, `apprise 2.4.0`, `granian 2.8.10`, `anyio 4.16.0`, `json-repair 0.64.10`, `pydantic-settings 2.16.4`), frontend toolchain (`vite 8.4.2`, `@tanstack/react-query 5.108.7`, `lucide-react 1.89.0`, `react 19.3.1`, `@biomejs/biome 2.6.10`, `uplot 1.6.32`, `vitest 5.1.2`), CI actions (`setup-uv@v10.4.2`, `cosign-installer@v4.1.4`, `setup-qemu-action@v4`), and pre-commit hooks (`v6.0.0`).
+
+### Security
+- SSRF protections validate resolved IPs across HTTP redirects and CDP WebSocket connections, plus cross-origin write protection middleware and signed `HttpOnly` session cookies.
+
 ## [0.3.3] - 2026-11-12
 
 ### Fixed

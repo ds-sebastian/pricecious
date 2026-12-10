@@ -2,6 +2,7 @@ import socket
 
 import pytest
 
+from app import urls
 from app.urls import UnsafeURLError, redact, validate_url
 
 
@@ -67,6 +68,27 @@ def test_hostname_resolving_to_private_address_is_rejected(monkeypatch):
     )
     with pytest.raises(UnsafeURLError, match="Private/internal"):
         validate_url("http://rebinding.example/")
+
+
+def test_dns_cache_reuses_public_resolution_until_ttl(monkeypatch):
+    calls = 0
+
+    def fake_getaddrinfo(host, port, *a, **k):
+        nonlocal calls
+        calls += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 80))]
+
+    monkeypatch.setattr("app.urls.socket.getaddrinfo", fake_getaddrinfo)
+    now = 1000.0
+    monkeypatch.setattr("app.urls.time.monotonic", lambda: now)
+
+    validate_url("https://cached.example/a")
+    validate_url("https://cached.example/b")
+    assert calls == 1
+
+    now += urls.DNS_CACHE_TTL + 1.0
+    validate_url("https://cached.example/c")
+    assert calls == 2
 
 
 def test_allow_private_skips_resolution():

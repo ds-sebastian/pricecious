@@ -5,27 +5,22 @@
 <h1 align="center">(My) Pricecious</h1>
 
 <p align="center">
-  Price tracking using A-Eyes 🤦
+  Fast, slim self-hosted price tracker with HTTP structured extraction, direct CDP rendering, and Vision AI
 </p>
 
 > [!WARNING]
 > This is 100% vibe-coded.
 
-**Pricecious** is a self-hosted price tracker. It opens product pages in a headless browser, takes a screenshot, and
-asks a vision model (Ollama, OpenAI, Anthropic, Gemini or OpenRouter) for the price and stock status. It keeps the
-history, charts it, forecasts it with Prophet, and notifies you through [Apprise](https://github.com/caronc/apprise)
-when prices drop, hit your target, or items come back in stock.
+**Pricecious** tracks product prices and stock across stores. Each scheduled check first attempts a fast **HTTP structured-data pass** (`JSON-LD`, OpenGraph, Microdata, or CSS selectors with conditional `ETag`/`Last-Modified` requests). When a page requires JavaScript rendering or visual reading, Pricecious connects directly to Chrome DevTools Protocol (Browserless) over WebSockets, captures compressed WebP screenshots (optionally focused via an interactive `crop_box`), and queries your choice of Vision AI provider (**Ollama**, **OpenAI**, **Anthropic**, **Gemini**, or **OpenRouter**) via lightweight direct HTTP adapters. It stores full history, plots interactive **uPlot** charts, computes built-in damped-trend price forecasts and sale insights, normalizes multi-currency comparisons via live FX rates, and notifies you through [Apprise](https://github.com/caronc/apprise).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/items-dark.png">
-  <img alt="Items page with product cards showing prices, stock status and targets" src="docs/screenshots/items-light.png">
+  <img alt="Tracked Items page with product cards showing prices, sparklines, extraction badges, stock status, and targets" src="docs/screenshots/items-light.png">
 </picture>
 
-## Quick start
+## Quick start (zero-DB SQLite default)
 
-You need Docker, and either an API key for a hosted model or a local Ollama with a vision model (e.g. `gemma3:4b`).
-Thinking models such as Qwen 3 work too. Thinking is off by default, since reading a price rarely needs it; turn it
-on under Settings → AI model → Advanced.
+You need Docker, plus either a hosted Vision API key or a local Ollama vision model (e.g. `gemma3:4b`). Pricecious runs out of the box on SQLite in WAL mode — no external database container is required unless you prefer PostgreSQL.
 
 1. Save this as `docker-compose.yml`:
 
@@ -37,24 +32,18 @@ on under Settings → AI model → Advanced.
         ports:
           - "127.0.0.1:8000:8000"
         environment:
-          - DATABASE_URL=postgresql://user:password@db:5432/pricewatch
+          - DATABASE_URL=sqlite+aiosqlite:///data/pricecious.db
           - BROWSERLESS_URL=ws://browserless:3000
+          # Optional built-in auth and secret encryption key:
+          # - PRICECIOUS_SECRET_KEY=change-me-to-a-long-random-string
+          # - PRICECIOUS_AUTH_PASSWORD=change-me
         depends_on:
-          - db
           - browserless
         extra_hosts:
           - "host.docker.internal:host-gateway"
         volumes:
+          - pricecious_data:/app/data
           - screenshots_data:/app/screenshots
-
-      db:
-        image: postgres:15-alpine
-        environment:
-          POSTGRES_USER: user
-          POSTGRES_PASSWORD: password
-          POSTGRES_DB: pricewatch
-        volumes:
-          - postgres_data:/var/lib/postgresql/data
 
       browserless:
         image: browserless/chrome:latest
@@ -64,155 +53,147 @@ on under Settings → AI model → Advanced.
           - MAX_CONCURRENT_SESSIONS=10
 
     volumes:
-      postgres_data:
+      pricecious_data:
       screenshots_data:
     ```
 
-2. Run `docker compose up -d` and open http://localhost:8000.
-3. In **Settings**, pick your AI provider and model, then add items from the **Items** page.
+    To use PostgreSQL instead, set `DATABASE_URL=postgresql://user:password@db:5432/pricewatch` (the `asyncpg` driver is wired automatically).
 
-## Keep it private
+2. Run `docker compose up -d` and open `http://localhost:8000`.
+3. In **Settings**, choose your AI provider and model, then add items from the **Items** page.
 
-Pricecious has no user authentication. Anyone who can reach it can change settings and trigger AI-backed checks, so keep
-it on a trusted LAN/VPN and never publish port 8000 directly to the unrestricted Internet.
+## Security & optional authentication
 
-When a reverse proxy shares the Docker network, replace the app's `ports` entry with `expose` so only the proxy can reach
-it:
+Pricecious supports built-in optional authentication alongside reverse-proxy protection:
 
-```yaml
-services:
-  app:
-    expose:
-      - "8000"
-    networks:
-      - default
-      - proxy
+- **Dashboard login (`PRICECIOUS_AUTH_PASSWORD`)**: enables a login gate and signed `HttpOnly` session cookies (`pricecious_session`).
+- **Programmatic access (`PRICECIOUS_API_KEY`)**: accepts `X-API-Key: <key>` or `Authorization: Bearer <key>` on API requests.
+- **Reverse-proxy SSO (`PRICECIOUS_TRUSTED_AUTH_HEADER`)**: trusts an authenticated user header injected by Authelia/Authentik/Caddy/Nginx (e.g. `Remote-User`).
+- **Secret encryption (`PRICECIOUS_SECRET_KEY`)**: encrypts stored AI API keys and Apprise URLs at rest with Fernet.
 
-networks:
-  proxy:
-    external: true
-```
-
-Restrict the proxy to your actual LAN or VPN subnet. For example, an Nginx deployment could use:
+Even with built-in auth enabled, keep port `8000` bound behind a reverse proxy or trusted LAN/VPN firewall whenever possible. When sharing a Docker network with a reverse proxy, replace `ports` with `expose: ["8000"]`:
 
 ```nginx
 location / {
     allow 192.168.1.0/24; # Replace with your LAN subnet
-    allow 100.64.0.0/10;  # Tailscale address range; remove if unused
+    allow 100.64.0.0/10;  # Tailscale range; remove if unused
     deny all;
     proxy_pass http://pricecious-app:8000;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;  # Recommended for /api/events SSE stream
 }
 ```
 
-For direct LAN access, change the app mapping to `8000:8000` and restrict it at the host firewall, for example:
-
-```bash
-sudo ufw allow from 192.168.1.0/24 to any port 8000 proto tcp
-```
-
-These ranges are examples only; narrow them to the networks you control. Browser cross-origin checks are additional
-drive-by protection, not a substitute for the firewall or proxy allowlist.
-
 ## Using it
 
-- **Items**: add a product page; the name, if you leave it out, and the currency come from the page on the first
-  check, which starts right away. Each card shows the latest price, stock status, a badge when the price is the
-  lowest seen (or the lowest in 90 days), and what went wrong if a check failed. When a page lists a range across
-  options, the price is the cheapest option and the top of the range is shown under it. A sale badge shows the
-  store's own promotion label and the discount from the crossed-out price. That's the store's claim; the green
-  "lowest" badges come from your own history, so seeing both is a good sign the sale is real. The **Needs attention** and
-  **Deals** filters gather those up. Click a screenshot to see what the browser saw.
-- **Bookmarklet**: the Add item dialog has a **+ Pricecious** link. Drag it to your bookmarks bar, then click it on
-  any product page to add that page.
-- **Item page**: price history with lowest/highest markers, out-of-stock periods shaded, an optional forecast, and
-  every reading. Filter readings by price, stock or confidence to find bad ones, tick them (or every match, across
-  pages) and delete them or set the right price in one go; the current price follows the newest reading. Corrected
-  readings count as confirmed, so "lowest price" deals and alerts use them.
-- **Compare**: items that share a tag (e.g. `gpu`) on one chart.
-- **Check all** checks every item that wasn't checked in the last 5 minutes, so repeated clicks don't run up your AI
-  bill. The check button on a single item always runs.
-- **Settings**: AI model, confidence thresholds, price sanity limits, browser behaviour, schedules and notification
-  profiles.
+- **Items & Product Groups**: add any product URL with `auto`, `http`, `browser`, or `vision` extraction mode. Group listings from multiple stores under a **Product Group** to track cross-store lowest prices in a unified currency. Switch between Grid cards (with inline SVG sparklines, WebP thumbnails, and live SSE check progress) and compact Table view, filter by tags/stock/deals/errors, sort, or apply bulk actions (pause, resume, tag, assign profile/group, delete).
+- **Web Share Target & PWA**: installable as a Progressive Web App (`manifest.webmanifest`) so sharing a product link from mobile opens the prefilled Add Item dialog directly.
+- **Item detail**: interactive **uPlot** price history with zoom, lowest/highest markers, out-of-stock shading, damped-trend forecast intervals, and sale insights (`median_price`, `typical_sale_price`, cadence, 30-day drop odds). Click a screenshot to inspect or drag-select a normalized `crop_box` region for focused AI reads. Filter, bulk-edit, or inspect historical reading screenshots in the readings table.
+- **Compare**: overlay items by **Tag** or **Product Group** on a single chart with carried-forward tooltips and automatic FX currency conversion (`/api/fx-rates`).
+- **Settings, Backups & Feeds**: monitor Vision AI calls/tokens/cost per model, test AI settings live against any item, configure notification profiles (with cooldowns, error alerts, below-median triggers, and screenshot attachments), inspect the notification delivery log, export/import JSON or CSV backups (`/api/export`, `/api/import`), subscribe via the Atom feed (`/feed.xml`), or scrape Prometheus telemetry (`/metrics`).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/item-dark.png">
-  <img alt="Item page with a price history chart, forecast and price statistics" src="docs/screenshots/item-light.png">
+  <img alt="Item detail page with uPlot price history chart, out-of-stock shading, damped-trend forecast, and sale insights" src="docs/screenshots/item-light.png">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/compare-dark.png">
-  <img alt="Compare page charting several items that share a tag" src="docs/screenshots/compare-light.png">
+  <img alt="Compare Stores page charting multiple items with automatic FX currency conversion and store ranking" src="docs/screenshots/compare-light.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/settings-dark.png">
+  <img alt="Settings page showing Vision AI model configuration, usage telemetry, and notification profiles" src="docs/screenshots/settings-light.png">
 </picture>
 
 ### When the AI gets it wrong
 
-Use **Test** in Settings → AI model to run your settings, saved or not, on one of your items and see the model's
-answer and raw reply. It's the quickest way to check a new model, key or base URL.
+Use **Test AI** in Settings → Vision AI Model & Usage to run your draft settings against any item and inspect the extracted JSON and latency.
 
-Signup and cookie popups are closed (or hidden) before the screenshot, and the AI is told to read the product behind
-anything left over, so they rarely need attention.
+- Drag a **price region (`crop_box`)** on the item screenshot dialog so Vision AI only sees the price/stock area.
+- Set a **Custom AI prompt** (`custom_prompt`), a **CSS selector**, or turn on **Include page text context for AI** in Settings.
+- Raise **Min price confidence** or enable **Reject extreme price jumps** to filter outliers automatically.
 
-- Add **Instructions for the AI** to the item (Edit → Advanced), e.g. "Use the price of the 2 TB model." This is also
-  how to track one option of a product whose page shows a price range.
-- Set a **Price element** CSS selector so the right part of the page is on screen.
-- Turn on **Send page text to the AI** in Settings for pages where the price is small or hard to read.
-- Raise **Minimum price confidence**. Readings below it are recorded but don't change the price.
-- Turn on **Reject sudden price jumps** to ignore misreads such as a price picked up from another product.
+### Extraction tiers & keeping AI costs down
 
-### Keeping AI costs down
+1. **Tier 0 (`http`)**: fetches HTML directly (`httpx` + `selectolax`), respecting `ETag`/`Last-Modified` and extracting `JSON-LD`, OpenGraph, Microdata, or CSS selectors with zero browser or AI cost.
+2. **Tier 1 (`browser`)**: renders via Browserless CDP (blocking trackers/fonts/media), reads in-page structured DOM data, and skips Vision AI whenever the page fingerprint is unchanged (`skip_unchanged_pages`).
+3. **Tier 2 (`vision`)**: calls the configured multimodal Vision AI provider with native JSON Schema structured output and tracks token usage and USD cost per model.
 
-Every check visits the page, but the AI is only asked when the page's prices or stock wording ("add to cart", "sold
-out", ...) differ from the last AI check, and at least once a day. Price changes on unrelated parts of the page just
-mean the AI is asked, so nothing is missed; with a CSS selector set, only that element's price counts. "Check now"
-always asks the AI. Settings shows how many checks didn't need it. The biggest lever is still the check interval:
-calls per day are roughly items × 24 ÷ hours between checks.
-
-Checks run on the item's own interval, else its notification profile's, else the global default. An item that fails
-repeatedly (20 times by default) is paused until you turn its scheduled checks back on.
+Repeatedly failing items pause automatically after `max_consecutive_failures` (default `20`).
 
 ## Configuration
 
-AI, scraper and schedule settings live in the Settings page. The container reads these environment variables:
+AI, scraper, validation, and schedule settings live in the **Settings** UI. Container startup options are read from environment variables:
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | PostgreSQL connection string (required). | |
-| `BROWSERLESS_URL` | WebSocket URL of Browserless, or of any Chrome with remote debugging. | `ws://browserless:3000` |
-| `BROWSERLESS_TOKEN` | Browserless token. | |
-| `BROWSERLESS_BLOCK_ADS` | Ask Browserless to block ads. | `false` |
-| `BROWSERLESS_STEALTH` | Browserless stealth mode. | `false` |
-| `BROWSERLESS_HEADLESS` | Headless mode passed to Browserless, e.g. `new`. | |
-| `BROWSERLESS_VIEWPORT_WIDTH` / `_HEIGHT` | Browser viewport in pixels. | |
-| `SCREENSHOT_DIR` | Where screenshots are kept. | `screenshots` |
-| `CORS_ORIGINS` | Extra trusted browser origins, comma separated. Same-origin requests need no entry. | |
-| `LOG_LEVEL` | Log level. | `INFO` |
+| `DATABASE_URL` | SQLite (`sqlite+aiosqlite:///...`) or PostgreSQL (`postgresql://...`) connection string. | `sqlite+aiosqlite:///data/pricecious.db` |
+| `BROWSERLESS_URL` | WebSocket URL of Browserless, or any Chrome with remote debugging. | `ws://browserless:3000` |
+| `BROWSERLESS_TOKEN` | Browserless authentication token. | |
+| `BROWSERLESS_BLOCK_ADS` | Enable Browserless ad blocking. | `false` |
+| `BROWSERLESS_STEALTH` | Enable Browserless stealth flags. | `false` |
+| `BROWSERLESS_HEADLESS` | Browserless headless mode query parameter (e.g. `new`). | |
+| `BROWSERLESS_VIEWPORT_WIDTH` / `_HEIGHT` | Browser viewport dimensions in pixels. | |
+| `SCREENSHOT_DIR` | Directory for WebP screenshots, thumbnails, and historical snapshots. | `screenshots` |
+| `STATIC_DIR` | Directory containing built frontend static assets served at `/`. | `static` |
+| `CORS_ORIGINS` | Extra trusted browser origins, comma separated. | |
+| `PRICECIOUS_PUBLIC_URL` | Public base URL used for Atom feed and notification links (alias `PUBLIC_URL`). | |
+| `PRICECIOUS_SECRET_KEY` | Secret key used for Fernet encryption and session signing (alias `SECRET_KEY`). | |
+| `PRICECIOUS_AUTH_PASSWORD` | Enable password login gate on dashboard/API (alias `AUTH_PASSWORD`). | |
+| `PRICECIOUS_API_KEY` | Static API key accepted via `X-API-Key` or `Bearer` token (alias `AUTH_API_KEY`). | |
+| `PRICECIOUS_TRUSTED_AUTH_HEADER` | Trusted SSO username header from reverse proxy (alias `AUTH_TRUSTED_AUTH_HEADER`). | |
+| `MAX_CONCURRENT_CHECKS` | Maximum concurrent item checks (`1`–`50`). | `5` |
+| `MAX_PER_DOMAIN_CHECKS` | Maximum concurrent checks per hostname (`1`–`20`). | `2` |
+| `LOG_LEVEL` | Application log level. | `INFO` |
+| `LOG_FORMAT` | Log format: `text` or `json`. | `text` |
+| `SQL_ECHO` | Enable SQLAlchemy query logging. | `false` |
 
-The Browserless options are sent as query parameters, so you don't have to escape JSON in a URL yourself. LiteLLM's
-own environment variables (such as `OPENAI_API_KEY`) also work when no API key is set in Settings.
+Provider API key environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` / `GOOGLE_API_KEY`, and `OPENROUTER_API_KEY`) are used as fallbacks when no API key is stored in Settings.
 
-The scraper only visits addresses that resolve to public IPs, including redirects, subresources and WebSockets. Still
-run Browserless behind an egress firewall that blocks private, loopback, link-local and metadata addresses.
+The scraper validates resolved IPs to block private, loopback, link-local, and metadata addresses across redirects and WebSockets. Still run Browserless behind an egress firewall blocking internal addresses.
+
+### Endpoints
+
+- `GET /health` — database health status
+- `GET /api/events` — Server-Sent Events live check-stage and update stream
+- `GET /api/fx-rates` — cached daily USD exchange rates for multi-currency comparison
+- `GET /api/export?format=json|csv` & `POST /api/import` — portable backup and restore
+- `GET /feed.xml` — Atom syndication feed of price drops, deals, and stock changes
+- `GET /metrics` — Prometheus text exposition metrics
 
 ### Notifications
 
-Create a notification profile in Settings with an [Apprise URL](https://github.com/caronc/apprise/wiki), for example
-`discord://webhook_id/webhook_token` or `ntfys://ntfy.sh/your-topic`, then choose it on each item. A profile can alert
-on price drops, reaching the target price, a new lowest price (after two weeks of history) and stock changes.
+Create profiles in **Settings** using any [Apprise URL](https://github.com/caronc/apprise/wiki) (`discord://...`, `ntfys://...`, `tgram://...`). Profiles support drops, target prices, new lows, below-median percentages, restock/out-of-stock transitions, error alerts, per-item cooldowns, optional screenshot attachments, and a persistent delivery log.
 
 ## Development
 
 ```bash
-uv sync                                   # Python 3.12 and dev tools
-uv run pytest                             # backend tests (SQLite)
-uv run ruff check . && uv run ruff format .
-cd frontend && npm install && npm run dev # UI on :5173, proxies /api to :8000
-npm run check                             # Biome lint + format check
+uv sync                                        # Python >= 3.12 toolchain + dev tools
+uv run ruff check . && uv run ruff format .    # lint and format backend
+uv run ty check app/                           # static type check backend
+uv run pytest                                  # backend test suite (SQLite)
+
+cd frontend
+npm install                                    # TypeScript, React, uPlot, Vitest, Biome
+npm run gen:api                                # regenerate src/api/schema.d.ts from FastAPI OpenAPI
+npx biome ci .                                 # Biome lint + format check (npm run fix to auto-fix)
+npm run typecheck                              # TypeScript strict type check
+npm run test                                   # Vitest frontend unit/component suite
+npm run build                                  # production bundle into dist/
+npm run dev                                    # Vite dev server on :5173 (proxies to :8000)
 ```
 
-Run the backend with `DATABASE_URL=... uv run alembic upgrade head && uv run granian --interface asgi app.main:app`.
-Set `TEST_POSTGRES_URL` to a disposable database to also test the migrations.
+Run the backend locally:
+
+```bash
+uv run alembic upgrade head
+uv run granian --interface asgi app.main:app
+```
+
+Set `TEST_POSTGRES_URL` to also run migration verification against PostgreSQL.
 
 ## License
 

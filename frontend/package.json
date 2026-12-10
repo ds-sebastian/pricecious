@@ -1,28 +1,42 @@
 {
 	"name": "pricecious-frontend",
 	"private": true,
+	"version": "0.4.0",
 	"type": "module",
 	"scripts": {
 		"dev": "vite",
 		"build": "vite build",
-		"check": "biome check .",
-		"fix": "biome check . --write"
+		"preview": "vite preview",
+		"lint": "biome check .",
+		"fix": "biome check --write .",
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"gen:api": "tmp=$(mktemp /tmp/pricecious-openapi.XXXXXX.json) && trap 'rm -f \"$tmp\"' EXIT && env -u DATABASE_URL uv run --project .. python -c 'import json; from app.main import app; s=app.openapi(); strip=lambda o: {k: strip(v) for k, v in o.items() if k != \"title\" or not isinstance(v, str)} if isinstance(o, dict) else ([strip(x) for x in o] if isinstance(o, list) else o); print(json.dumps({\"openapi\": s[\"openapi\"], \"info\": s[\"info\"], \"paths\": {}, \"components\": strip(s[\"components\"])}))' > \"$tmp\" && npx openapi-typescript \"$tmp\" -o src/api/schema.d.ts --root-types --root-types-no-schema-prefix --root-types-keep-casing"
 	},
 	"dependencies": {
-		"@tanstack/react-query": "^5.108.4",
+		"@tanstack/react-query": "^5.108.7",
 		"clsx": "^2.1.1",
-		"lucide-react": "^1.87.0",
+		"lucide-react": "^1.89.0",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
 		"react-router-dom": "^7.18.7",
-		"recharts": "^3.11.1",
-		"sonner": "^2.0.8"
+		"sonner": "^2.0.8",
+		"uplot": "^1.6.32"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.6.10",
 		"@tailwindcss/vite": "^4.3.5",
+		"@testing-library/jest-dom": "^8.0.0",
+		"@testing-library/react": "^16.3.3",
+		"@testing-library/user-event": "^14.6.14",
+		"@types/react": "^19.3.3",
+		"@types/react-dom": "^19.3.0",
 		"@vitejs/plugin-react": "^6.3.1",
+		"jsdom": "^31.0.1",
+		"openapi-typescript": "^7.13.0",
 		"tailwindcss": "^4.3.3",
-		"vite": "^8.4.1"
+		"typescript": "^5.9.3",
+		"vite": "^8.4.2",
+		"vitest": "^5.1.2"
 	}
 }

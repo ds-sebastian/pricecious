@@ -5,16 +5,24 @@ RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+FROM python:3.13-slim AS backend
 WORKDIR /app
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy PATH="/app/.venv/bin:$PATH"
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_PREFERENCE=only-system
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-dev --no-install-project
+RUN uv sync --locked --no-dev --no-install-project --python /usr/local/bin/python3
+
+FROM python:3.13-slim
+RUN addgroup --system pricecious && adduser --system --ingroup pricecious --home /app pricecious
+WORKDIR /app
+COPY --from=backend /app/.venv /app/.venv
 COPY alembic.ini ./
 COPY app ./app
 COPY --from=frontend /frontend/dist ./static
+RUN mkdir -p /app/data /app/screenshots && chown -R pricecious:pricecious /app/data /app/screenshots
+ENV PATH="/app/.venv/bin:$PATH"
 
+USER pricecious
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"

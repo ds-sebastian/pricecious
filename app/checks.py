@@ -1,43 +1,46 @@
-"""Price checks: claiming items, capture, extraction, persistence, alerts, and the scheduler loop."""
+"""Price checks: claiming items, 3-tier capture/extraction, persistence, alerts, and scheduler."""
 
 import asyncio
 import hashlib
+import io
 import json
 import logging
-import os
 import random
 import re
 import time
 from collections.abc import Coroutine, Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlparse
 
-from sqlalchemy import or_, select, update
+from PIL import Image
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app import ai, analytics, database, forecast, notify, scraper
+from app import ai, analytics, database, events, extract_http, forecast, fx, metrics, notify, scraper
 from app import settings as app_settings
+from app.config import get_env
 from app.database import utcnow
+from app.logging_config import item_id_var
 from app.models import Item, PriceHistory
 from app.settings import AppSettings
 
 logger = logging.getLogger(__name__)
 
-SCREENSHOT_DIR = Path(os.getenv("SCREENSHOT_DIR", "screenshots"))
 MAX_CONCURRENT_CHECKS = 5
 MIN_INTERVAL_MINUTES = 5
 CLAIM_TIMEOUT = timedelta(hours=1)
 CHECK_ALL_SKIPS_RECENT = timedelta(minutes=5)
 MAX_JITTER_SECONDS = 30
 HEARTBEAT_SECONDS = 60
-# Even an unchanged page gets a real AI check this often, as a safety net.
 AI_RECHECK = timedelta(hours=24)
-# A big jump reported with middling confidence is applied but flagged for review.
+STRUCTURED_VISION_RECHECK = timedelta(days=7)
+MAX_HISTORY_SCREENSHOTS = 20
+THUMBNAIL_WIDTH = 480
 UNCERTAIN_CHANGE_PERCENT = 20
 UNCERTAIN_CONFIDENCE = 0.7
 
 PRICE_TEXT = re.compile(r"[$€£¥₹₩]\s?\d[\d.,]*|\d[\d.,]*\s?(?:[$€£¥₹₩]|\b(?:USD|EUR|GBP|CAD|AUD)\b)")
-# Wording whose appearance or disappearance means the AI should look again.
 PAGE_PHRASES = (
     "add to cart",
     "add to basket",
@@ -55,12 +58,30 @@ PAGE_PHRASES = (
     "sale ends",
 )
 
-_slots = asyncio.Semaphore(MAX_CONCURRENT_CHECKS)
+_slots = asyncio.Semaphore(get_env().max_concurrent_checks)
+_domain_semaphores: dict[str, asyncio.Semaphore] = {}
 _tasks: set[asyncio.Task] = set()
 
 
 def screenshot_file(item_id: int) -> Path:
-    return SCREENSHOT_DIR / f"item_{item_id}.png"
+    return get_env().screenshot_dir / f"item_{item_id}.webp"
+
+
+def thumbnail_file(item_id: int) -> Path:
+    return get_env().screenshot_dir / f"item_{item_id}_thumb.webp"
+
+
+def legacy_screenshot_file(item_id: int) -> Path:
+    return get_env().screenshot_dir / f"item_{item_id}.png"
+
+
+def history_screenshot_file(filename: str) -> Path:
+    return get_env().screenshot_dir / "history" / Path(filename).name
+
+
+def _domain_slot(url: str) -> asyncio.Semaphore:
+    host = (urlparse(url).hostname or "").lower() or "default"
+    return _domain_semaphores.setdefault(host, asyncio.Semaphore(get_env().max_per_domain_checks))
 
 
 def interval_minutes(item: Item, default: int) -> int:
@@ -137,12 +158,11 @@ async def shutdown() -> None:
 
 
 async def check_item(item_id: int, *, jitter: bool = False, force_ai: bool = False) -> None:
-    """Run a check for an already-claimed item. The claim is released however it ends.
-
-    force_ai asks the model even if the page looks unchanged, as someone clicking "Check now" expects.
-    """
+    """Run a check for an already-claimed item. The claim is released however it ends."""
+    token = item_id_var.set(item_id)
+    started = time.monotonic()
     try:
-        if jitter:  # spread scheduled checks out instead of hitting sites in bursts
+        if jitter:
             await asyncio.sleep(random.uniform(0, MAX_JITTER_SECONDS))
         async with _slots:
             await _check(item_id, force_ai)
@@ -150,8 +170,89 @@ async def check_item(item_id: int, *, jitter: bool = False, force_ai: bool = Fal
         await asyncio.shield(_release(item_id))
         raise
     except Exception:
-        logger.exception(f"Check crashed for item {item_id}")
+        logger.exception("Check crashed for item %d", item_id)
         await _release(item_id)
+    finally:
+        metrics.observe_duration(time.monotonic() - started)
+        events.bus.publish("item.updated", {"id": item_id})
+        item_id_var.reset(token)
+
+
+def _should_try_http_fast_path(item: Item, force_ai: bool) -> bool:
+    if force_ai or item.extraction_mode not in {"auto", "http"}:
+        return False
+    if item.extraction_mode == "http":
+        return True
+    return (
+        item.ai_checked_at is not None
+        and item.screenshot_updated_at is not None
+        and utcnow() - item.ai_checked_at < STRUCTURED_VISION_RECHECK
+    )
+
+
+def _should_use_dom_structured(item: Item, capture: scraper.Capture, force_ai: bool) -> bool:
+    if force_ai or item.extraction_mode != "auto" or capture.structured is None:
+        return False
+    if capture.structured.price is None and capture.structured.in_stock is not False:
+        return False
+    return item.ai_checked_at is not None and utcnow() - item.ai_checked_at < STRUCTURED_VISION_RECHECK
+
+
+async def _try_tier0_http(item: Item, settings: AppSettings) -> bool:
+    """Attempt fast HTTP extraction. Return True when the check is fully handled."""
+    events.bus.publish("item.checking", {"id": item.id, "stage": "fetching"})
+    http_res = await extract_http.fetch_structured(
+        item.url,
+        selector=item.selector,
+        etag=item.http_etag,
+        last_modified=item.http_last_modified,
+        timeout_ms=settings.scraper_timeout,
+    )
+    if http_res is not None and http_res.not_modified:
+        await _record_skip(item.id, method="http_304", etag=http_res.etag, last_modified=http_res.last_modified)
+        metrics.inc("http_fast_path")
+        metrics.inc("checks_skipped")
+        return True
+    if http_res is not None and http_res.extraction is not None:
+        fp = page_fingerprint_text(http_res.selector_text or http_res.text, http_res.text)
+        await _commit_extraction(
+            item_id=item.id,
+            extraction=http_res.extraction,
+            settings=settings,
+            method=http_res.method or "json_ld",
+            fingerprint=fp,
+            title=http_res.title,
+            usage=ai.AIUsage(),
+            raw_screenshot=None,
+            used_ai=False,
+            etag=http_res.etag,
+            last_modified=http_res.last_modified,
+        )
+        metrics.inc("http_fast_path")
+        metrics.inc("checks_ok")
+        return True
+    if item.extraction_mode == "http":
+        await _record_failure(item.id, "No structured price found via HTTP", "scrape_failed", settings)
+        metrics.inc("checks_failed")
+        return True
+    return False
+
+
+async def _capture_with_browser(item: Item, settings: AppSettings) -> scraper.Capture | None:
+    events.bus.publish("item.checking", {"id": item.id, "stage": "rendering"})
+    try:
+        return await scraper.capture(
+            item.url,
+            selector=item.selector,
+            scroll_pixels=settings.smart_scroll_pixels if settings.smart_scroll_enabled else 0,
+            timeout_ms=settings.scraper_timeout,
+        )
+    except Exception as exc:
+        if isinstance(exc, scraper.ScrapeError) and exc.capture:
+            await _save_screenshot(item.id, exc.capture.screenshot)
+        await _record_failure(item.id, describe(exc), "scrape_failed", settings)
+        metrics.inc("checks_failed")
+        return None
 
 
 async def _check(item_id: int, force_ai: bool = False) -> None:
@@ -160,66 +261,229 @@ async def _check(item_id: int, force_ai: bool = False) -> None:
         settings = await app_settings.load(db)
     if item is None:
         return
-    logger.info(f"Checking item {item_id}: {item.name}")
+    logger.info("Checking item %d: %s", item_id, item.name)
 
-    try:
-        capture = await scraper.capture(
-            item.url,
-            selector=item.selector,
-            scroll_pixels=settings.smart_scroll_pixels if settings.smart_scroll_enabled else 0,
-            timeout_ms=settings.scraper_timeout,
-        )
-    except Exception as exc:
-        if isinstance(exc, scraper.ScrapeError) and exc.capture:
-            await _save_screenshot(item_id, exc.capture.screenshot)
-        await _record_failure(item_id, describe(exc), "scrape_failed", settings)
-        return
-    await _save_screenshot(item_id, capture.screenshot)
+    async with _domain_slot(item.url):
+        if _should_try_http_fast_path(item, force_ai) and await _try_tier0_http(item, settings):
+            return
+        capture = await _capture_with_browser(item, settings)
+        if capture is None:
+            return
 
+    screenshot_ts, full_webp = await _save_screenshot(item_id, capture.screenshot)
     fingerprint = page_fingerprint(capture)
-    if not force_ai and can_skip_ai(item, capture, fingerprint, settings):
-        await _record_skip(item_id)
+
+    if not force_ai and item.extraction_mode != "vision" and can_skip_ai(item, capture, fingerprint, settings):
+        await _record_skip(item_id, screenshot_ts=screenshot_ts)
+        metrics.inc("ai_skips")
+        metrics.inc("checks_skipped")
         return
 
+    if _should_use_dom_structured(item, capture, force_ai):
+        assert capture.structured is not None
+        await _commit_extraction(
+            item_id=item_id,
+            extraction=capture.structured,
+            settings=settings,
+            method=f"dom_{capture.structured_method or 'structured'}",
+            fingerprint=fingerprint,
+            title=capture.title,
+            usage=ai.AIUsage(),
+            raw_screenshot=full_webp,
+            screenshot_ts=screenshot_ts,
+            used_ai=False,
+        )
+        metrics.inc("checks_ok")
+        return
+
+    events.bus.publish("item.checking", {"id": item_id, "stage": "extracting"})
     try:
-        extraction = await ai.extract(
+        extraction, usage = await ai.extract_detailed(
             capture.screenshot,
             settings,
             url=item.url,
             page_text=capture.text[: settings.text_context_length] if settings.text_context_enabled else None,
             custom_prompt=item.custom_prompt,
             last_price=item.current_price,
+            crop_box=ai.parse_crop_box(item.crop_box),
         )
     except Exception as exc:
         await _record_failure(item_id, f"AI extraction failed: {describe(exc)}", "ai_failed", settings, ai_call=True)
+        metrics.inc("ai_calls")
+        metrics.inc("checks_failed")
         return
 
+    metrics.inc("ai_calls")
+    metrics.inc("checks_ok")
+    await _commit_extraction(
+        item_id=item_id,
+        extraction=extraction,
+        settings=settings,
+        method="vision",
+        fingerprint=fingerprint,
+        title=capture.title,
+        usage=usage,
+        raw_screenshot=full_webp,
+        screenshot_ts=screenshot_ts,
+        used_ai=True,
+    )
+
+
+async def _send_commit_alerts(
+    db: AsyncSession,
+    item: Item,
+    *,
+    old_price: float | None,
+    old_stock: bool | None,
+    previous_low: float | None,
+    median_90d: float | None,
+    old_product_best: float | None,
+) -> None:
+    if item.notification_profile is None:
+        return
+    public_url = get_env().public_url
+    alerts_to_send = notify.build_alerts(
+        item, old_price, old_stock, previous_low, median_90d=median_90d, public_url=public_url
+    )
+    if item.product is not None and (
+        prod_alert := notify.product_best_price_alert(item.product, item, old_product_best, public_url=public_url)
+    ):
+        alerts_to_send.append(prod_alert)
+    if alerts_to_send:
+        shot_path = screenshot_file(item.id)
+        await notify.deliver_alerts(
+            db, item, alerts_to_send, screenshot_path=str(shot_path) if shot_path.is_file() else None
+        )
+
+
+def _update_item_meta(
+    item: Item,
+    *,
+    method: str,
+    fingerprint: str,
+    title: str,
+    usage: ai.AIUsage,
+    used_ai: bool,
+    screenshot_ts: datetime | None,
+    etag: str | None,
+    last_modified: str | None,
+) -> None:
+    if not item.name and title:
+        item.name = scraper.product_name(title)
+    item.page_fingerprint = fingerprint
+    item.last_extraction_method = method
+    if etag is not None:
+        item.http_etag = etag
+    if last_modified is not None:
+        item.http_last_modified = last_modified
+    if screenshot_ts is not None:
+        item.screenshot_updated_at = screenshot_ts
+    if used_ai:
+        item.ai_checked_at = utcnow()
+        item.ai_calls += 1
+        item.ai_input_tokens += usage.prompt_tokens
+        item.ai_output_tokens += usage.completion_tokens
+        item.ai_cost_usd = round((item.ai_cost_usd or 0.0) + usage.cost_usd, 6)
+    item.is_refreshing, item.refresh_started_at = False, None
+
+
+async def _commit_extraction(
+    *,
+    item_id: int,
+    extraction: ai.Extraction,
+    settings: AppSettings,
+    method: str,
+    fingerprint: str,
+    title: str,
+    usage: ai.AIUsage,
+    raw_screenshot: bytes | None,
+    used_ai: bool,
+    screenshot_ts: datetime | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+) -> None:
     async with database.SessionLocal() as db:
         item = await db.get(Item, item_id)
-        if item is None:  # deleted while it was being checked
-            screenshot_file(item_id).unlink(missing_ok=True)
+        if item is None:
+            _unlink_item_files(item_id)
             return
-        old_price, old_stock = item.current_price, item.in_stock
-        previous_low = await analytics.previous_low(db, item_id, settings.confidence_threshold_price)
-        if history := apply_extraction(item, extraction, settings):
-            db.add(history)
-        if not item.name:
-            item.name = scraper.product_name(capture.title)
-        item.page_fingerprint, item.ai_checked_at = fingerprint, utcnow()
-        item.ai_calls += 1
-        item.is_refreshing, item.refresh_started_at = False, None
-        await db.commit()
 
-    for title, body in notify.alerts(item, old_price, old_stock, previous_low):
-        await notify.send(item.notification_profile.apprise_url, title, body)
+        profile = item.notification_profile
+        old_product_best = None
+        if profile is not None and item.product_id is not None:
+            old_product_best = await db.scalar(
+                select(func.min(Item.current_price)).where(
+                    Item.product_id == item.product_id, Item.current_price.is_not(None)
+                )
+            )
+        old_price, old_stock = item.current_price, item.in_stock
+
+        previous_low = None
+        if profile is not None and profile.notify_on_new_low:
+            if item.first_recorded_at is not None and item.min_price_all is not None:
+                if utcnow() - item.first_recorded_at >= analytics.LOW_MIN_HISTORY:
+                    previous_low = float(item.min_price_all)
+            else:
+                previous_low = await analytics.previous_low(db, item_id, settings.confidence_threshold_price)
+
+        median_90d = (
+            await analytics.median_recent_price(db, item_id, settings.confidence_threshold_price)
+            if profile is not None and profile.notify_below_median_percent
+            else None
+        )
+
+        if history := apply_extraction(item, extraction, settings):
+            history.extraction_method = method
+            if used_ai:
+                history.input_tokens, history.output_tokens, history.cost_usd = (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.cost_usd,
+                )
+            else:
+                history.ai_model = history.ai_provider = None
+            price_changed = old_price is None or (
+                item.current_price is not None and abs(float(item.current_price) - float(old_price)) >= 0.005
+            )
+            if raw_screenshot and price_changed:
+                history.screenshot_file = await _save_history_screenshot(item_id, raw_screenshot, history.timestamp)
+            db.add(history)
+
+        _update_item_meta(
+            item,
+            method=method,
+            fingerprint=fingerprint,
+            title=title,
+            usage=usage,
+            used_ai=used_ai,
+            screenshot_ts=screenshot_ts,
+            etag=etag,
+            last_modified=last_modified,
+        )
+        await db.flush()
+        await analytics.refresh_item_summary(db, item_id, settings.confidence_threshold_price)
+        await db.commit()
+        await _send_commit_alerts(
+            db,
+            item,
+            old_price=old_price,
+            old_stock=old_stock,
+            previous_low=previous_low,
+            median_90d=median_90d,
+            old_product_best=old_product_best,
+        )
+
+
+def page_fingerprint_text(scoped_text: str, full_text: str) -> str:
+    prices = sorted({re.sub(r"\s", "", match) for match in PRICE_TEXT.findall(scoped_text)})
+    lowered = full_text.lower()
+    phrases = [phrase for phrase in PAGE_PHRASES if phrase in lowered]
+    return hashlib.sha256(json.dumps([prices, phrases]).encode()).hexdigest()
 
 
 def page_fingerprint(capture: scraper.Capture) -> str:
     """Hash of the prices and stock/sale wording on the page: what a check cares about, ignoring the rest."""
-    prices = sorted({re.sub(r"\s", "", match) for match in PRICE_TEXT.findall(capture.selector_text or capture.text)})
-    lowered = capture.text.lower()
-    phrases = [phrase for phrase in PAGE_PHRASES if phrase in lowered]
-    return hashlib.sha256(json.dumps([prices, phrases]).encode()).hexdigest()
+    return page_fingerprint_text(capture.selector_text or capture.text, capture.text)
 
 
 def can_skip_ai(item: Item, capture: scraper.Capture, fingerprint: str, settings: AppSettings) -> bool:
@@ -228,11 +492,10 @@ def can_skip_ai(item: Item, capture: scraper.Capture, fingerprint: str, settings
         return False
     if item.ai_checked_at is None or utcnow() - item.ai_checked_at >= AI_RECHECK:
         return False
-    # Only repeat clean results, and only when the known price is visibly on the page (not drawn in an image).
     if item.last_error or item.current_price is None:
         return False
     shown = (ai.parse_price(match) for match in PRICE_TEXT.findall(capture.selector_text or capture.text))
-    return any(price is not None and abs(price - item.current_price) < 0.005 for price in shown)
+    return any(price is not None and abs(price - float(item.current_price)) < 0.005 for price in shown)
 
 
 def apply_extraction(item: Item, extraction: ai.Extraction, settings: AppSettings) -> PriceHistory | None:
@@ -251,11 +514,11 @@ def apply_extraction(item: Item, extraction: ai.Extraction, settings: AppSetting
         item.in_stock, item.in_stock_confidence = extraction.in_stock, extraction.in_stock_confidence
 
     if price is None:
-        if extraction.in_stock is not False:  # sold-out pages often hide the price
+        if extraction.in_stock is not False:
             item.last_error, item.error_type = "No price found on the page", "no_price"
         return None
 
-    if not item.currency:  # detected once; after that it's the user's to change
+    if not item.currency:
         item.currency = extraction.currency or ai.infer_currency(item.url)
 
     if price_confidence < settings.confidence_threshold_price:
@@ -298,32 +561,47 @@ def _price_problem(price: float, old_price: float | None, settings: AppSettings)
         change = (price - old_price) / old_price * 100
         limit = settings.price_outlier_threshold_percent
         if abs(change) > limit:
-            message = f"Rejected {price:.2f}: a {change:+.0f}% change exceeds the {limit:g}% outlier limit"
-            return message, "outlier_rejected"
+            return (
+                f"Rejected {price:.2f}: a {change:+.0f}% change exceeds the {limit:g}% outlier limit",
+                "outlier_rejected",
+            )
     return None
 
 
-async def _record_skip(item_id: int) -> None:
-    logger.info(f"Item {item_id}: page unchanged, skipped the AI")
+async def _record_skip(
+    item_id: int,
+    *,
+    method: str | None = None,
+    screenshot_ts: datetime | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+) -> None:
+    logger.info("Item %d: page unchanged, skipped the AI", item_id)
+    values: dict = {
+        "last_checked": utcnow(),
+        "consecutive_failures": 0,
+        "ai_skips": Item.ai_skips + 1,
+        "is_refreshing": False,
+        "refresh_started_at": None,
+    }
+    if method is not None:
+        values["last_extraction_method"] = method
+    if screenshot_ts is not None:
+        values["screenshot_updated_at"] = screenshot_ts
+    if etag is not None:
+        values["http_etag"] = etag
+    if last_modified is not None:
+        values["http_last_modified"] = last_modified
     async with database.SessionLocal() as db:
-        await db.execute(
-            update(Item)
-            .where(Item.id == item_id)
-            .values(
-                last_checked=utcnow(),
-                consecutive_failures=0,
-                ai_skips=Item.ai_skips + 1,
-                is_refreshing=False,
-                refresh_started_at=None,
-            )
-        )
+        await db.execute(update(Item).where(Item.id == item_id).values(**values))
         await db.commit()
 
 
 async def _record_failure(
     item_id: int, message: str, error_type: str, settings: AppSettings, *, ai_call: bool = False
 ) -> None:
-    logger.warning(f"Check failed for item {item_id}: {message}")
+    logger.warning("Check failed for item %d: %s", item_id, message)
+    paused_reason: str | None = None
     async with database.SessionLocal() as db:
         item = await db.get(Item, item_id)
         if item is None:
@@ -334,10 +612,14 @@ async def _record_failure(
         item.last_error, item.error_type = message, error_type
         if item.consecutive_failures >= settings.max_consecutive_failures:
             item.is_active = False
-            item.last_error = f"Paused after {item.consecutive_failures} failed checks in a row. Last error: {message}"
-            item.error_type = "auto_deactivated"
+            paused_reason = f"Paused after {item.consecutive_failures} failed checks in a row. Last error: {message}"
+            item.last_error, item.error_type = paused_reason, "auto_deactivated"
         item.is_refreshing, item.refresh_started_at = False, None
         await db.commit()
+
+        if paused_reason and item.notification_profile and item.notification_profile.notify_on_error:
+            alert = notify.auto_paused_alert(item, paused_reason, public_url=get_env().public_url)
+            await notify.deliver_alerts(db, item, [alert])
 
 
 async def _release(item_id: int) -> None:
@@ -346,15 +628,76 @@ async def _release(item_id: int) -> None:
         await db.commit()
 
 
-async def _save_screenshot(item_id: int, png: bytes) -> None:
+def _to_webp_and_thumb(raw_bytes: bytes) -> tuple[bytes, bytes]:
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            already_webp = img.format == "WEBP"
+            rgb = img.convert("RGB")
+            if already_webp:
+                full_webp = raw_bytes
+            else:
+                full_buf = io.BytesIO()
+                rgb.save(full_buf, format="WEBP", quality=85, method=2)
+                full_webp = full_buf.getvalue()
+
+            if rgb.width > THUMBNAIL_WIDTH:
+                ratio = THUMBNAIL_WIDTH / rgb.width
+                thumb = rgb.resize((THUMBNAIL_WIDTH, max(1, int(rgb.height * ratio))), Image.Resampling.BILINEAR)
+            else:
+                thumb = rgb
+            thumb_buf = io.BytesIO()
+            thumb.save(thumb_buf, format="WEBP", quality=78, method=2)
+            return full_webp, thumb_buf.getvalue()
+    except Exception:
+        return raw_bytes, raw_bytes
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+async def _save_screenshot(item_id: int, raw_bytes: bytes) -> tuple[datetime, bytes]:
+    def write() -> bytes:
+        full_webp, thumb_webp = _to_webp_and_thumb(raw_bytes)
+        _write_atomic(screenshot_file(item_id), full_webp)
+        _write_atomic(thumbnail_file(item_id), thumb_webp)
+        return full_webp
+
+    full_webp = await asyncio.to_thread(write)
+    return utcnow(), full_webp
+
+
+async def _save_history_screenshot(item_id: int, webp_or_raw: bytes, ts: datetime) -> str:
+    filename = f"item_{item_id}_{int(ts.timestamp())}.webp"
+
     def write() -> None:
-        path = screenshot_file(item_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_bytes(png)
-        tmp.replace(path)  # atomic, so the UI never serves a half-written file
+        data = webp_or_raw if webp_or_raw[:4] == b"RIFF" else _to_webp_and_thumb(webp_or_raw)[0]
+        target = history_screenshot_file(filename)
+        _write_atomic(target, data)
+
+        siblings = sorted(
+            target.parent.glob(f"item_{item_id}_*.webp"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for old in siblings[MAX_HISTORY_SCREENSHOTS:]:
+            old.unlink(missing_ok=True)
 
     await asyncio.to_thread(write)
+    return filename
+
+
+def _unlink_item_files(item_id: int) -> None:
+    screenshot_file(item_id).unlink(missing_ok=True)
+    thumbnail_file(item_id).unlink(missing_ok=True)
+    legacy_screenshot_file(item_id).unlink(missing_ok=True)
+    hist_dir = get_env().screenshot_dir / "history"
+    if hist_dir.is_dir():
+        for old in hist_dir.glob(f"item_{item_id}_*.webp"):
+            old.unlink(missing_ok=True)
 
 
 def describe(exc: Exception) -> str:
@@ -363,20 +706,40 @@ def describe(exc: Exception) -> str:
     return message[:300]
 
 
+def _parse_iso(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
 async def run_scheduler() -> None:
-    """Every minute, start checks for items that are due, and refresh forecasts on their interval."""
-    last_forecast = time.monotonic()
+    """Every minute, start checks for items that are due, and refresh forecasts/FX on their schedule."""
     while True:
         await asyncio.sleep(HEARTBEAT_SECONDS)
         try:
             async with database.SessionLocal() as db:
                 settings = await app_settings.load(db)
                 due = await claim_due(db, settings)
+                last_forecast = _parse_iso(await app_settings.get_meta(db, "_last_forecast_at"))
+                last_fx = _parse_iso(await app_settings.get_meta(db, "_last_fx_at"))
+
             if due:
-                logger.info(f"{len(due)} items due for a check")
+                logger.info("%d items due for a check", len(due))
                 enqueue(due, jitter=True)
-            if time.monotonic() - last_forecast >= settings.forecasting_interval_hours * 3600:
-                last_forecast = time.monotonic()
+
+            now = utcnow()
+            if last_forecast is None or now - last_forecast >= timedelta(hours=settings.forecasting_interval_hours):
                 spawn(forecast.forecast_all())
+            if last_fx is None or now - last_fx >= fx.STALE_AFTER:
+
+                async def _refresh_fx() -> None:
+                    async with database.SessionLocal() as fx_db:
+                        await fx.refresh_rates(fx_db)
+                        await app_settings.set_meta(fx_db, "_last_fx_at", utcnow().isoformat())
+
+                spawn(_refresh_fx())
         except Exception:
             logger.exception("Scheduler tick failed")
