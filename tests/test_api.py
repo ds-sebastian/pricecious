@@ -2,11 +2,12 @@ from datetime import timedelta
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 
-from app import checks
+from app import checks, events
+from app.config import reset_env
 from app.database import utcnow
-from app.models import Item, PriceHistory
+from app.models import FXRate, Item, NotificationLog, PriceHistory
 from app.scraper import Capture
 
 ITEM = {"url": "https://example.com/product", "name": "Widget", "target_price": 100}
@@ -37,6 +38,7 @@ async def test_create_and_list_items(client):
     assert created["next_check"] is None
     listed = (await client.get("/api/items")).json()
     assert [item["name"] for item in listed] == ["Widget"]
+    assert (await client.get("/api/tags")).json() == [{"name": "gpu", "count": 1}, {"name": "ssd", "count": 1}]
 
 
 async def test_next_check_is_utc(client, db):
@@ -61,7 +63,6 @@ async def test_unnamed_item_gets_currency_from_its_domain(client):
 
 @pytest.mark.parametrize("currency", ["", "  ", None])
 async def test_blank_currency_is_detected_from_the_domain(client, currency):
-    # The add form sends every text field, so a blank currency arrives as "" (or null from API clients).
     created = await create_item(client, url="https://shop.example.de/grinder", currency=currency)
     assert created["currency"] == "EUR"
 
@@ -90,7 +91,9 @@ async def test_items_report_deals(client, db):
         ({"currency": "dollars"}, 422),
         ({"target_price": -1}, 422),
         ({"check_interval_minutes": 1}, 422),
+        ({"crop_box": "1.5,0,0.2,0.2"}, 422),
         ({"notification_profile_id": 999}, 404),
+        ({"product_id": 999}, 404),
     ],
 )
 async def test_invalid_items_are_rejected(client, fields, status):
@@ -113,18 +116,33 @@ async def test_resuming_a_paused_item_resets_failures(client, db):
     assert updated["last_error"] is None
 
 
+async def test_manual_price_edit_records_history_and_survives_sync(client):
+    item = await create_item(client, current_price=100.0)
+    updated = await client.put(
+        f"/api/items/{item['id']}", json=ITEM | {"current_price": 85.0, "crop_box": "0.1,0.2,0.5,0.4"}
+    )
+    assert updated.status_code == 200
+    assert updated.json()["current_price"] == 85.0
+    assert updated.json()["crop_box"] == "0.1000,0.2000,0.5000,0.4000"
+
+    hist = (await client.get(f"/api/items/{item['id']}/history")).json()["items"]
+    assert len(hist) == 1
+    assert hist[0]["price"] == 85.0
+    assert hist[0]["extraction_method"] == "manual"
+
+
 async def test_delete_item_removes_history_and_screenshot(client, db):
     item = await create_item(client)
     db.add(PriceHistory(item_id=item["id"], price=10))
     await db.commit()
     screenshot = checks.screenshot_file(item["id"])
     screenshot.parent.mkdir(parents=True, exist_ok=True)
-    screenshot.write_bytes(b"png")
+    screenshot.write_bytes(b"webp")
 
     assert (await client.delete(f"/api/items/{item['id']}")).status_code == 204
 
     assert (await client.get("/api/items")).json() == []
-    assert (await db.scalars(PriceHistory.__table__.select())).all() == []
+    assert (await db.scalars(select(PriceHistory))).all() == []
     assert not screenshot.exists()
     assert (await client.delete(f"/api/items/{item['id']}")).status_code == 404
 
@@ -167,8 +185,126 @@ async def test_check_all_skips_recently_checked_items(client, db, enqueued):
     assert first == {"queued": 2, "recently_checked": 1}
     assert sorted(enqueued) == sorted([stale["id"], new["id"]])
 
-    # A single item can still be checked on demand.
     assert (await client.post(f"/api/items/{fresh['id']}/check")).json() == {"queued": True}
+
+
+# Bulk items, products, export/import, FX, AI telemetry, notifications
+
+
+async def test_bulk_item_actions(client):
+    a = await create_item(client, name="A", tags="gpu")
+    b = await create_item(client, name="B")
+
+    assert (await client.post("/api/items/bulk", json={"action": "pause", "ids": [a["id"], b["id"]]})).json() == {
+        "count": 2
+    }
+    assert all(not i["is_active"] for i in (await client.get("/api/items")).json())
+
+    await client.post("/api/items/bulk", json={"action": "resume", "ids": [a["id"]]})
+    await client.post("/api/items/bulk", json={"action": "tag", "ids": [b["id"]], "tag": "deal"})
+    items = {i["id"]: i for i in (await client.get("/api/items")).json()}
+    assert items[a["id"]]["is_active"] is True
+    assert items[b["id"]]["tags"] == "deal"
+
+    await client.post("/api/items/bulk", json={"action": "untag", "ids": [b["id"]], "tag": "deal"})
+    await client.post("/api/items/bulk", json={"action": "delete", "ids": [b["id"]]})
+    assert [i["id"] for i in (await client.get("/api/items")).json()] == [a["id"]]
+
+
+async def test_products_compute_best_price_across_currencies(client, db):
+    db.add_all([FXRate(currency="USD", rate_to_usd=1.0), FXRate(currency="EUR", rate_to_usd=1.2)])
+    await db.commit()
+
+    prod = (
+        await client.post("/api/products", json={"name": "RTX 5080", "target_price": 1000, "currency": "USD"})
+    ).json()
+    us_item = await create_item(
+        client, url="https://us.example/gpu", currency="USD", current_price=1100.0, product_id=prod["id"]
+    )
+    eu_item = await create_item(
+        client, url="https://eu.example/gpu", currency="EUR", current_price=800.0, product_id=prod["id"], in_stock=True
+    )
+
+    listed = (await client.get("/api/products")).json()
+    assert len(listed) == 1
+    assert listed[0]["best_item_id"] == eu_item["id"]  # 800 EUR * 1.2 = 960 USD < 1100 USD
+    assert listed[0]["best_price"] == 960.0
+    assert listed[0]["best_store"] == "eu.example"
+    assert listed[0]["in_stock_any"] is True
+    assert sorted(listed[0]["item_ids"]) == sorted([us_item["id"], eu_item["id"]])
+
+    assert (await client.delete(f"/api/products/{prod['id']}")).status_code == 204
+    assert (await client.get("/api/items")).json()[0]["product_id"] is None
+
+
+async def test_export_and_import_json_and_csv(client, db):
+    it = await create_item(client, name="Exported", tags="desk")
+    db.add(PriceHistory(item_id=it["id"], price=59.99, extraction_method="json_ld"))
+    await db.commit()
+
+    exported_json = (await client.get("/api/export?format=json")).json()
+    assert len(exported_json["items"]) == 1
+    assert exported_json["items"][0]["history"][0]["price"] == 59.99
+
+    exported_csv = (await client.get("/api/export?format=csv")).text
+    assert "https://example.com/product" in exported_csv
+
+    # Import skips existing URL, creates valid new URL, rejects private URL
+    imported = (
+        await client.post(
+            "/api/import",
+            json={
+                "items": [
+                    {"url": it["url"], "name": "Dup"},
+                    {
+                        "url": "https://newshop.example/item",
+                        "name": "New",
+                        "history": [{"price": 45.0, "in_stock": True}],
+                    },
+                    {"url": "http://127.0.0.1/bad", "name": "Unsafe"},
+                ]
+            },
+        )
+    ).json()
+    assert imported["created"] == 1
+    assert imported["skipped"] == 1
+    assert len(imported["errors"]) == 1
+
+
+async def test_fx_ai_stats_and_notifications_endpoints(client, db):
+    it = await create_item(client, name="Tracked")
+    await db.execute(
+        Item.__table__.update()
+        .where(Item.id == it["id"])
+        .values(ai_calls=3, ai_skips=7, ai_input_tokens=1500, ai_output_tokens=200, ai_cost_usd=0.012)
+    )
+    db.add(
+        PriceHistory(
+            item_id=it["id"],
+            price=50.0,
+            ai_provider="openai",
+            ai_model="gpt-5-mini",
+            input_tokens=500,
+            output_tokens=80,
+            cost_usd=0.004,
+            extraction_method="vision",
+        )
+    )
+    db.add(PriceHistory(item_id=it["id"], price=50.0, extraction_method="json_ld"))
+    db.add(NotificationLog(item_id=it["id"], event_type="price_drop", title="Drop", body="Body", status="sent"))
+    await db.commit()
+
+    fx_res = (await client.get("/api/fx-rates")).json()
+    assert fx_res["base"] == "USD" and "EUR" in fx_res["rates"]
+
+    stats = (await client.get("/api/stats/ai")).json()
+    assert stats["total_calls"] == 3
+    assert stats["total_skips"] == 7
+    assert stats["http_fast_path"] == 1
+    assert stats["by_model"][0]["model"] == "gpt-5-mini"
+
+    logs = (await client.get("/api/notifications")).json()
+    assert len(logs) == 1 and logs[0]["title"] == "Drop"
 
 
 # History
@@ -232,7 +368,7 @@ async def test_editing_or_deleting_history_updates_current_price(client, db):
     current = (await client.get("/api/items")).json()[0]
     assert (current["current_price"], current["in_stock"], current["promotion"]) == (55, False, "Flash sale")
     edited = (await client.get(f"/api/items/{item['id']}/history")).json()["items"][0]
-    assert edited["price_confidence"] is None  # a price entered by hand is trusted
+    assert edited["price_confidence"] is None
 
     await client.delete(f"/api/history/{latest.id}")
     current = (await client.get("/api/items")).json()[0]
@@ -268,7 +404,7 @@ async def test_bulk_delete_by_filters_only_touches_matching_readings(client, db)
     assert await _prices(client, item["id"]) == [10]
     assert await _prices(client, other["id"]) == [20]
     current = {i["id"]: i["current_price"] for i in (await client.get("/api/items")).json()}
-    assert current == {item["id"]: 10, other["id"]: None}  # the other item is untouched
+    assert current == {item["id"]: 10, other["id"]: None}
 
 
 async def test_bulk_delete_by_ids_ignores_other_items(client, db):
@@ -295,9 +431,8 @@ async def test_bulk_update_backfills_a_confirmed_price(client, db):
     readings = (await client.get(f"/api/items/{item['id']}/history")).json()["items"]
     fixed = [r for r in readings if r["price"] == 11]
     assert len(fixed) == 2
-    # Corrected by hand, so trusted like a manual entry; the range top still fits, the "was" price is kept.
     assert all(r["price_confidence"] is None and r["price_high"] == 15 and r["regular_price"] == 11.5 for r in fixed)
-    assert {r["in_stock"] for r in fixed} == {None, True}  # stock untouched
+    assert {r["in_stock"] for r in fixed} == {None, True}
 
     body = {"action": "update", "ids": [fixed[0]["id"]], "price": 12, "in_stock": False}
     await client.post(f"/api/items/{item['id']}/history/bulk", json=body)
@@ -326,7 +461,7 @@ async def test_stock_can_be_set_back_to_unknown(client, db):
     assert (await client.post(f"/api/items/{item['id']}/history/bulk", json=body)).json() == {"count": 1}
 
     readings = (await client.get(f"/api/items/{item['id']}/history")).json()["items"]
-    assert [(r["price"], r["in_stock"]) for r in readings] == [(10, None), (12, None)]  # prices untouched
+    assert [(r["price"], r["in_stock"]) for r in readings] == [(10, None), (12, None)]
     await client.put(f"/api/history/{readings[0]['id']}", json={"price": 11})
     assert (await client.get(f"/api/items/{item['id']}/history")).json()["items"][0]["in_stock"] is None
 
@@ -342,7 +477,7 @@ async def test_item_takes_confidences_from_its_latest_reading(client, db):
     current = (await client.get("/api/items")).json()[0]
     assert (current["current_price"], current["current_price_confidence"], current["in_stock_confidence"]) == (
         10,
-        None,  # corrected by hand
+        None,
         0.4,
     )
 
@@ -402,7 +537,6 @@ async def test_api_key_is_never_returned(client):
     saved = (await client.put("/api/settings", json={"ai_api_key": "sk-secret"})).json()
     assert saved["ai_api_key"] == "********"
 
-    # Sending the mask back (an untouched form field) keeps the stored key.
     await client.put("/api/settings", json={"ai_api_key": "********", "ai_model": "gpt-5-mini"})
     assert (await client.get("/api/settings")).json()["ai_api_key"] == "********"
 
@@ -438,6 +572,12 @@ async def test_profile_url_is_masked_and_kept_when_unchanged(client, monkeypatch
     assert send.await_args.args[0] == PROFILE["apprise_url"]
 
 
+async def test_default_profile_auto_assigned_on_create(client):
+    profile = (await client.post("/api/notification-profiles", json=PROFILE | {"is_default": True})).json()
+    item = await create_item(client, name="AutoProfile")
+    assert item["notification_profile_id"] == profile["id"]
+
+
 async def test_profile_validation(client):
     await client.post("/api/notification-profiles", json=PROFILE)
     duplicate = await client.post("/api/notification-profiles", json=PROFILE)
@@ -459,12 +599,60 @@ async def test_failed_test_notification_is_reported(client, monkeypatch):
     assert response.status_code == 502
 
 
-# App shell and security
+# App shell, security, metrics, RSS & cache headers
 
 
-async def test_health_and_unknown_api_paths(client):
+async def test_health_metrics_feed_and_unknown_api_paths(client, db):
     assert (await client.get("/health")).json() == {"status": "ok"}
     assert (await client.get("/api/nope")).status_code == 404
+
+    prom = await client.get("/metrics")
+    assert prom.status_code == 200
+    assert "pricecious_items_total" in prom.text
+
+    feed = await client.get("/feed.xml")
+    assert feed.status_code == 200
+    assert "<feed xmlns=" in feed.text
+
+
+async def test_optional_auth_cookie_api_key_and_trusted_header(client, monkeypatch):
+    monkeypatch.setenv("PRICECIOUS_AUTH_PASSWORD", "secret123")
+    monkeypatch.setenv("PRICECIOUS_API_KEY", "api-tok")
+    monkeypatch.setenv("PRICECIOUS_TRUSTED_AUTH_HEADER", "X-Auth-User")
+    reset_env()
+
+    assert (await client.get("/api/items")).status_code == 401
+    assert (await client.get("/screenshots/item_1.webp")).status_code == 401
+    status = (await client.get("/api/auth/status")).json()
+    assert status == {"enabled": True, "authenticated": False, "password_login": True, "user": None}
+
+    assert (await client.post("/api/auth/login", json={"password": "wrong"})).status_code == 401
+    login = await client.post("/api/auth/login", json={"password": "secret123"})
+    assert login.status_code == 200 and login.json()["authenticated"] is True
+    assert (await client.get("/api/items")).status_code == 200
+
+    await client.post("/api/auth/logout")
+    assert (await client.get("/api/items")).status_code == 401
+
+    assert (await client.get("/api/items", headers={"Authorization": "Bearer api-tok"})).status_code == 200
+    assert (await client.get("/api/items", headers={"X-Auth-User": "alice"})).status_code == 200
+
+
+async def test_screenshot_cache_headers_and_sse_bus(client, db, png):
+    item = await create_item(client)
+    path = checks.screenshot_file(item["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+    resp_v = await client.get(f"/screenshots/{path.name}?v=123")
+    assert resp_v.status_code == 200
+    assert "immutable" in resp_v.headers["cache-control"]
+
+    # Verify EventBus publishes to active subscribers cleanly.
+    async with events.bus.subscription() as queue:
+        events.bus.publish("item.updated", {"id": item["id"]})
+        evt, payload = await queue.get()
+        assert (evt, payload) == ("item.updated", {"id": item["id"]})
 
 
 @pytest.mark.parametrize(
@@ -493,7 +681,6 @@ async def test_cross_origin_writes_are_rejected(client, headers):
 
 
 async def test_edits_and_deletes_can_travel_as_post(client):
-    """Proxies that only allow GET and POST still get through: the UI sends POST ?_method=PUT|DELETE."""
     item = await create_item(client)
 
     response = await client.post(f"/api/items/{item['id']}?_method=PUT", json={"url": item["url"], "name": "Renamed"})
@@ -505,7 +692,6 @@ async def test_edits_and_deletes_can_travel_as_post(client):
 
 async def test_method_override_is_limited(client):
     item = await create_item(client)
-    # Only POST is overridden, only to PUT or DELETE, and the cross-origin check still applies.
     await client.get(f"/api/items/{item['id']}?_method=DELETE")
     assert (await client.post("/api/items/check-all?_method=GET")).status_code == 200
     cross_site = await client.post(
@@ -524,11 +710,13 @@ async def test_trusted_origin_gets_cors_headers(client):
 
 
 @pytest.fixture
-async def item_with_screenshot(client, png):
+async def item_with_screenshot(client, db, png):
     item = await create_item(client)
     path = checks.screenshot_file(item["id"])
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(png)
+    await db.execute(update(Item).where(Item.id == item["id"]).values(screenshot_updated_at=utcnow()))
+    await db.commit()
     return item
 
 
@@ -547,7 +735,7 @@ async def test_ai_test_uses_unsaved_settings_and_saved_screenshot(client, item_w
     screenshot, settings = ask.await_args.args
     assert screenshot == png
     assert settings.ai_model == "llava"
-    assert (await client.get("/api/settings")).json()["ai_model"] == "gemma3:4b"  # nothing was saved
+    assert (await client.get("/api/settings")).json()["ai_model"] == "gemma3:4b"
 
 
 async def test_ai_test_reports_unparseable_replies_and_failures(client, item_with_screenshot, monkeypatch):

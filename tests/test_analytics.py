@@ -2,7 +2,15 @@ from datetime import timedelta
 
 import pytest
 
-from app.analytics import CHART_POINTS, deals, item_analytics, previous_low
+from app.analytics import (
+    CHART_POINTS,
+    deals,
+    deals_from_item,
+    item_analytics,
+    previous_low,
+    refresh_item_summary,
+    sparklines,
+)
 from app.database import utcnow
 from app.models import Item, PriceForecast, PriceHistory
 
@@ -25,7 +33,7 @@ def add_history(db, item, *points):
 
 async def test_empty_history(db, item):
     data = await item_analytics(db, item, days=30, sigma=None)
-    assert data == {"stats": None, "history": [], "annotations": [], "forecast": []}
+    assert data == {"stats": None, "history": [], "annotations": [], "forecast": [], "sale_insights": None}
 
 
 async def test_stats_and_24h_change(db, item):
@@ -61,7 +69,7 @@ async def test_outliers_are_filtered_from_chart_but_not_stats(db, item):
 
 async def test_history_is_downsampled_to_real_readings(db, item):
     prices = [100.0 + h % 7 for h in range(2000)]
-    prices[1234] = 500.0  # a one-off spike must survive thinning
+    prices[1234] = 500.0
     add_history(db, item, *[(h / 4, prices[h], None) for h in range(2000)])
     await db.commit()
 
@@ -69,7 +77,7 @@ async def test_history_is_downsampled_to_real_readings(db, item):
 
     assert len(history) <= 4 * (CHART_POINTS + 1)
     assert history == sorted(history, key=lambda p: p["timestamp"])
-    assert {p["price"] for p in history} <= set(prices)  # nothing averaged into a price never seen
+    assert {p["price"] for p in history} <= set(prices)
     assert max(p["price"] for p in history) == 500.0
 
 
@@ -120,9 +128,9 @@ async def test_lowest_in_90_days_needs_90_days_of_history(db, item):
 @pytest.mark.parametrize(
     "points",
     [
-        [(60, 90.0, 0.9), (1, 90.0, 0.9)],  # never higher: not a deal
-        [(5, 120.0, 0.9), (1, 90.0, 0.9)],  # too little history to call it a record
-        [(30, 120.0, 0.9), (20, 10.0, 0.2), (1, 90.0, 0.9)],  # a misread doesn't count, so this is a record
+        [(60, 90.0, 0.9), (1, 90.0, 0.9)],
+        [(5, 120.0, 0.9), (1, 90.0, 0.9)],
+        [(30, 120.0, 0.9), (20, 10.0, 0.2), (1, 90.0, 0.9)],
     ],
 )
 async def test_deal_edge_cases(db, item, points):
@@ -139,8 +147,28 @@ async def test_previous_low_ignores_misreads_and_short_histories(db, item):
         ]
     )
     await db.commit()
-    assert await previous_low(db, item.id, 0.5) is None  # only 3 days tracked
+    assert await previous_low(db, item.id, 0.5) is None
 
     db.add(PriceHistory(item_id=item.id, timestamp=now - timedelta(days=20), price=110.0, price_confidence=0.9))
     await db.commit()
     assert await previous_low(db, item.id, 0.5) == 100.0
+
+
+async def test_refresh_item_summary_and_sparklines(db, item):
+    now = utcnow()
+    db.add_all(
+        PriceHistory(item_id=item.id, timestamp=now - timedelta(days=30 - i), price=100.0 + i, price_confidence=0.9)
+        for i in range(25)
+    )
+    item.current_price = 90.0
+    db.add(PriceHistory(item_id=item.id, timestamp=now, price=90.0, price_confidence=0.9))
+    await db.commit()
+
+    await refresh_item_summary(db, item.id, 0.5)
+    await db.commit()
+    await db.refresh(item)
+    assert deals_from_item(item) == "lowest_seen"
+
+    sparks = await sparklines(db, [item.id], 0.5, max_points=10)
+    assert len(sparks[item.id]) == 10
+    assert sparks[item.id][-1] == 90.0

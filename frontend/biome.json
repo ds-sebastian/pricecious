@@ -1,6 +1,9 @@
 {
-	"$schema": "https://biomejs.dev/schemas/2.6.2/schema.json",
+	"$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
+	"formatter": {
+		"lineWidth": 100
+	},
 	"files": {
-		"includes": ["**", "!dist", "!**/*.css"]
+		"includes": ["**", "!dist", "!**/*.css", "!src/api/schema.d.ts"]
 	}
 }

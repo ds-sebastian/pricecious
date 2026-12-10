@@ -10,5 +10,8 @@ frontend/dist/
 static/
 /screenshots/
 *.db
+*.db-wal
+*.db-shm
+/data/
 .env
 docker-compose.yml

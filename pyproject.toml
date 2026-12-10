@@ -1,24 +1,25 @@
 [project]
 name = "pricecious"
-version = "0.3.3"
-description = "Self-hosted price tracker that reads prices from screenshots with vision models"
+version = "0.4.0"
+description = "Fast, slim self-hosted price tracker with HTTP structured extraction, direct CDP rendering, and Vision AI"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "aiosqlite",
     "alembic",
     "apprise",
     "asyncpg",
+    "cryptography",
     "fastapi",
     "granian",
-    "httpx",
+    "httpx[http2]",
     "json-repair",
-    "litellm>=1.106.2,!=1.107.0",  # 1.107.0 was a compromised release (2026-10-21)
-    "pandas",
     "pillow",
-    "playwright",
-    "prophet",
     "pydantic",
-    "sqlalchemy",
+    "pydantic-settings",
+    "selectolax",
+    "sqlalchemy[asyncio]",
+    "websockets",
 ]
 
 [build-system]
@@ -30,10 +31,10 @@ packages = ["app"]
 
 [dependency-groups]
 dev = [
-    "aiosqlite",
     "pytest",
     "pytest-asyncio",
     "ruff",
+    "ty",
 ]
 
 [tool.ruff]
@@ -50,5 +51,6 @@ known-first-party = ["app"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 filterwarnings = ["ignore:'imghdr' is deprecated:DeprecationWarning"]  # inside apprise

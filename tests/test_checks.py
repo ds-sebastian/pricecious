@@ -6,9 +6,10 @@ import pytest
 from sqlalchemy import select
 
 from app import checks
-from app.ai import Extraction, ExtractionError
+from app.ai import AIUsage, Extraction, ExtractionError
 from app.database import utcnow
-from app.models import Item, NotificationProfile, PriceHistory
+from app.extract_http import HttpCapture
+from app.models import Item, NotificationLog, NotificationProfile, PriceHistory
 from app.scraper import Capture, ScrapeError
 from app.settings import AppSettings
 
@@ -22,9 +23,6 @@ def extraction(price=100.0, in_stock=True, price_confidence=0.9, in_stock_confid
     return Extraction(
         price=price, in_stock=in_stock, price_confidence=price_confidence, in_stock_confidence=in_stock_confidence
     )
-
-
-# apply_extraction
 
 
 def test_accepted_price_updates_item_and_returns_history():
@@ -64,7 +62,7 @@ def test_outliers_are_rejected_in_both_directions(price):
 
     assert history is None
     assert item.current_price == 100.0
-    assert item.in_stock is True  # nothing from a rejected extraction is applied
+    assert item.in_stock is True
     assert item.error_type == "outlier_rejected"
 
 
@@ -99,9 +97,6 @@ def test_low_confidence_stock_is_ignored():
     item = make_item()
     checks.apply_extraction(item, extraction(in_stock=False, in_stock_confidence=0.2), AppSettings())
     assert item.in_stock is True
-
-
-# Claims and scheduling
 
 
 async def test_claim_is_exclusive_until_stale(db):
@@ -172,7 +167,7 @@ async def test_cancelled_check_releases_its_claim(db, monkeypatch):
     db.add(item)
     await db.commit()
     await checks.claim(db, [item.id])
-    monkeypatch.setattr(checks, "_slots", asyncio.Semaphore(0))  # queue forever
+    monkeypatch.setattr(checks, "_slots", asyncio.Semaphore(0))
 
     task = asyncio.create_task(checks.check_item(item.id))
     await asyncio.sleep(0)
@@ -182,9 +177,6 @@ async def test_cancelled_check_releases_its_claim(db, monkeypatch):
 
     await db.refresh(item)
     assert item.is_refreshing is False
-
-
-# Full check
 
 
 @pytest.fixture
@@ -205,9 +197,18 @@ async def claimed_item(db):
     return item
 
 
-async def test_successful_check_saves_result_screenshot_and_notifies(db, claimed_item, png, monkeypatch):
+async def test_successful_check_saves_webp_thumb_history_and_notifies(db, claimed_item, png, monkeypatch):
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "page text")))
-    monkeypatch.setattr(checks.ai, "extract", AsyncMock(return_value=extraction(price=95.0)))
+    monkeypatch.setattr(
+        checks.ai,
+        "extract_detailed",
+        AsyncMock(
+            return_value=(
+                extraction(price=95.0),
+                AIUsage(prompt_tokens=200, completion_tokens=30, cost_usd=0.001),
+            )
+        ),
+    )
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(checks.notify, "send", send)
 
@@ -216,24 +217,104 @@ async def test_successful_check_saves_result_screenshot_and_notifies(db, claimed
     await db.refresh(claimed_item)
     assert claimed_item.current_price == 95.0
     assert claimed_item.is_refreshing is False
-    assert checks.screenshot_file(claimed_item.id).read_bytes() == png
-    assert (await db.scalars(select(PriceHistory.price))).all() == [95.0]
+    assert claimed_item.last_extraction_method == "vision"
+    assert (claimed_item.ai_input_tokens, claimed_item.ai_output_tokens) == (200, 30)
+    assert claimed_item.screenshot_updated_at is not None
+    assert checks.screenshot_file(claimed_item.id).is_file()
+    assert checks.thumbnail_file(claimed_item.id).is_file()
+
+    history = (await db.scalars(select(PriceHistory))).all()
+    assert len(history) == 1
+    assert history[0].price == 95.0
+    assert history[0].screenshot_file is not None
+    assert checks.history_screenshot_file(history[0].screenshot_file).is_file()
+
     titles = [call.args[1] for call in send.await_args_list]
     assert titles == ["Price drop: Widget", "Target price reached: Widget"]
 
 
+async def test_tier0_http_fast_path_and_304_skip_browser(db, claimed_item, monkeypatch):
+    claimed_item.extraction_mode = "http"
+    await db.commit()
+
+    capture_mock = AsyncMock()
+    monkeypatch.setattr(checks.scraper, "capture", capture_mock)
+    monkeypatch.setattr(checks.notify, "send", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        checks.extract_http,
+        "fetch_structured",
+        AsyncMock(
+            side_effect=[
+                HttpCapture(
+                    etag='"e1"',
+                    title="Widget Pro | Store",
+                    text="Widget Pro $95.00",
+                    extraction=extraction(price=95.0),
+                    method="json_ld",
+                ),
+                HttpCapture(not_modified=True, etag='"e1"'),
+            ]
+        ),
+    )
+
+    await checks.check_item(claimed_item.id)
+    await db.refresh(claimed_item)
+    assert claimed_item.current_price == 95.0
+    assert claimed_item.last_extraction_method == "json_ld"
+    assert claimed_item.http_etag == '"e1"'
+    assert claimed_item.ai_calls == 0
+
+    await checks.claim(db, [claimed_item.id])
+    await checks.check_item(claimed_item.id)
+    await db.refresh(claimed_item)
+    assert claimed_item.last_extraction_method == "http_304"
+    assert claimed_item.ai_skips == 1
+    capture_mock.assert_not_called()
+
+
+async def test_dom_structured_shortcut_skips_ai_after_recent_vision(db, claimed_item, png, monkeypatch):
+    claimed_item.ai_checked_at = utcnow()
+    claimed_item.screenshot_updated_at = utcnow()
+    await db.commit()
+
+    monkeypatch.setattr(checks.extract_http, "fetch_structured", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        checks.scraper,
+        "capture",
+        AsyncMock(
+            return_value=Capture(
+                png,
+                "Widget $88",
+                structured=extraction(price=88.0),
+                structured_method="json_ld",
+            )
+        ),
+    )
+    ai_mock = AsyncMock()
+    monkeypatch.setattr(checks.ai, "extract_detailed", ai_mock)
+    monkeypatch.setattr(checks.notify, "send", AsyncMock(return_value=True))
+
+    await checks.check_item(claimed_item.id)
+    await db.refresh(claimed_item)
+    assert claimed_item.current_price == 88.0
+    assert claimed_item.last_extraction_method == "dom_json_ld"
+    ai_mock.assert_not_called()
+
+
 async def test_page_text_is_only_sent_when_enabled(db, claimed_item, png, monkeypatch):
+    monkeypatch.setattr(checks.extract_http, "fetch_structured", AsyncMock(return_value=None))
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "x" * 10_000)))
-    extract = AsyncMock(return_value=extraction())
-    monkeypatch.setattr(checks.ai, "extract", extract)
+    extract_mock = AsyncMock(return_value=(extraction(), AIUsage()))
+    monkeypatch.setattr(checks.ai, "extract_detailed", extract_mock)
     monkeypatch.setattr(checks.notify, "send", AsyncMock())
 
     await checks.check_item(claimed_item.id)
-    assert extract.await_args.kwargs["page_text"] is None
+    assert extract_mock.await_args.kwargs["page_text"] is None
 
     await checks.app_settings.save(db, {"text_context_enabled": True, "text_context_length": 1000})
-    await checks.check_item(claimed_item.id)
-    assert extract.await_args.kwargs["page_text"] == "x" * 1000
+    await checks.claim(db, [claimed_item.id])
+    await checks.check_item(claimed_item.id, force_ai=True)
+    assert extract_mock.await_args.kwargs["page_text"] == "x" * 1000
 
 
 async def test_scrape_failure_keeps_what_the_browser_saw(db, claimed_item, png, monkeypatch):
@@ -252,7 +333,11 @@ async def test_scrape_failure_keeps_what_the_browser_saw(db, claimed_item, png, 
 
 async def test_ai_failure_reports_the_reason(db, claimed_item, png, monkeypatch):
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "")))
-    monkeypatch.setattr(checks.ai, "extract", AsyncMock(side_effect=ExtractionError("Invalid API key\ndetails")))
+    monkeypatch.setattr(
+        checks.ai,
+        "extract_detailed",
+        AsyncMock(side_effect=ExtractionError("Invalid API key\ndetails")),
+    )
 
     await checks.check_item(claimed_item.id)
 
@@ -261,17 +346,25 @@ async def test_ai_failure_reports_the_reason(db, claimed_item, png, monkeypatch)
     assert claimed_item.last_error == "AI extraction failed: Invalid API key"
 
 
-async def test_repeated_failures_pause_the_item(db, claimed_item, monkeypatch):
+async def test_repeated_failures_pause_the_item_and_notify_on_error(db, claimed_item, monkeypatch):
+    await db.execute(NotificationProfile.__table__.update().values(notify_on_error=True))
+    await db.commit()
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(side_effect=ScrapeError("timeout")))
+    send = AsyncMock(return_value=True)
+    monkeypatch.setattr(checks.notify, "send", send)
     await checks.app_settings.save(db, {"max_consecutive_failures": 2})
 
     await checks.check_item(claimed_item.id)
+    await checks.claim(db, [claimed_item.id])
     await checks.check_item(claimed_item.id)
 
     await db.refresh(claimed_item)
     assert claimed_item.is_active is False
     assert claimed_item.error_type == "auto_deactivated"
     assert claimed_item.last_error.startswith("Paused after 2 failed checks")
+    assert send.await_count == 1
+    assert "Checks paused: Widget" in send.await_args.args[1]
+    assert (await db.scalar(select(NotificationLog.event_type))) == "auto_paused"
 
 
 async def test_scheduler_tick_claims_due_items(db, monkeypatch):
@@ -281,6 +374,8 @@ async def test_scheduler_tick_claims_due_items(db, monkeypatch):
     enqueued = []
     monkeypatch.setattr(checks, "enqueue", lambda ids, jitter: enqueued.extend(ids))
     monkeypatch.setattr(checks, "HEARTBEAT_SECONDS", 0)
+    monkeypatch.setattr(checks.forecast, "forecast_all", AsyncMock())
+    monkeypatch.setattr(checks.fx, "refresh_rates", AsyncMock())
 
     task = asyncio.create_task(checks.run_scheduler())
     while not enqueued:
@@ -297,13 +392,13 @@ async def test_first_check_names_the_item_and_detects_currency(db, png, monkeypa
     await checks.claim(db, [item.id])
     capture = Capture(png, "", "Acme Grinder | Shop")
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=capture))
-    monkeypatch.setattr(checks.ai, "extract", AsyncMock(return_value=extraction(price=10.0)))
+    monkeypatch.setattr(checks.ai, "extract_detailed", AsyncMock(return_value=(extraction(price=10.0), AIUsage())))
 
     await checks.check_item(item.id)
 
     await db.refresh(item)
     assert item.name == "Acme Grinder"
-    assert item.currency == "GBP"  # the model gave none, so the domain decides
+    assert item.currency == "GBP"
 
 
 def test_currency_is_detected_once_and_then_left_alone():
@@ -323,7 +418,7 @@ async def test_new_low_is_announced(db, claimed_item, png, monkeypatch):
     )
     await db.commit()
     monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "")))
-    monkeypatch.setattr(checks.ai, "extract", AsyncMock(return_value=extraction(price=105.0)))
+    monkeypatch.setattr(checks.ai, "extract_detailed", AsyncMock(return_value=(extraction(price=105.0), AIUsage())))
     send = AsyncMock(return_value=True)
     monkeypatch.setattr(checks.notify, "send", send)
 
@@ -339,8 +434,7 @@ PAGE = "Acme Grinder $149.00 Add to cart Reviews: great grinder, 4.8 stars"
 
 @pytest.fixture
 async def tracked(db, png, monkeypatch):
-    """An item with one clean AI check behind it, and mocks for the next one."""
-    item = Item(url="https://example.com", name="Grinder")
+    item = Item(url="https://example.com", name="Grinder", extraction_mode="browser")
     db.add(item)
     await db.commit()
     page = {"text": PAGE, "selector_text": ""}
@@ -349,8 +443,8 @@ async def tracked(db, png, monkeypatch):
         "capture",
         AsyncMock(side_effect=lambda *a, **k: Capture(png, page["text"], "", page["selector_text"])),
     )
-    extract = AsyncMock(return_value=extraction(price=149.0))
-    monkeypatch.setattr(checks.ai, "extract", extract)
+    extract_mock = AsyncMock(return_value=(extraction(price=149.0), AIUsage()))
+    monkeypatch.setattr(checks.ai, "extract_detailed", extract_mock)
     monkeypatch.setattr(checks.notify, "send", AsyncMock())
 
     async def check(**kwargs):
@@ -359,13 +453,13 @@ async def tracked(db, png, monkeypatch):
         await db.refresh(item)
 
     await check()
-    assert extract.await_count == 1
-    return item, page, extract, check
+    assert extract_mock.await_count == 1
+    return item, page, extract_mock, check
 
 
 async def test_unchanged_page_skips_the_ai(db, tracked):
     item, page, extract, check = tracked
-    page["text"] = PAGE.replace("great grinder, 4.8 stars", "love it, 4.9 stars")  # noise only
+    page["text"] = PAGE.replace("great grinder, 4.8 stars", "love it, 4.9 stars")
 
     await check()
 
@@ -377,9 +471,9 @@ async def test_unchanged_page_skips_the_ai(db, tracked):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda page: page.update(text=PAGE.replace("$149.00", "$129.00")),  # the price moved
-        lambda page: page.update(text=PAGE.replace("Add to cart", "Sold out")),  # stock wording changed
-        lambda page: page.update(text="Acme Grinder Add to cart"),  # price not in the text (e.g. an image)
+        lambda page: page.update(text=PAGE.replace("$149.00", "$129.00")),
+        lambda page: page.update(text=PAGE.replace("Add to cart", "Sold out")),
+        lambda page: page.update(text="Acme Grinder Add to cart"),
     ],
 )
 async def test_relevant_changes_go_to_the_ai(tracked, change):
@@ -416,26 +510,29 @@ async def test_skipping_can_be_turned_off(db, tracked):
 
 
 async def test_selector_scopes_the_fingerprint(db, png, monkeypatch):
-    item = Item(url="https://example.com", name="Grinder", selector=".price")
+    item = Item(url="https://example.com", name="Grinder", selector=".price", extraction_mode="browser")
     db.add(item)
     await db.commit()
     texts = iter([PAGE + " Related: $19.99", PAGE + " Related: $24.99"])
     monkeypatch.setattr(
         checks.scraper, "capture", AsyncMock(side_effect=lambda *a, **k: Capture(png, next(texts), "", "$149.00"))
     )
-    extract = AsyncMock(return_value=extraction(price=149.0))
-    monkeypatch.setattr(checks.ai, "extract", extract)
+    extract_mock = AsyncMock(return_value=(extraction(price=149.0), AIUsage()))
+    monkeypatch.setattr(checks.ai, "extract_detailed", extract_mock)
 
     for _ in range(2):
         await checks.claim(db, [item.id])
         await checks.check_item(item.id)
 
-    assert extract.await_count == 1  # other products' prices changed, the tracked one didn't
+    assert extract_mock.await_count == 1
 
 
 async def test_editing_an_item_forces_a_fresh_ai_check(client, db, tracked):
     item, _, extract, check = tracked
-    response = await client.put(f"/api/items/{item.id}", json={"url": item.url, "custom_prompt": "Use the 2 kg bag"})
+    response = await client.put(
+        f"/api/items/{item.id}",
+        json={"url": item.url, "custom_prompt": "Use the 2 kg bag", "extraction_mode": "browser"},
+    )
     assert response.status_code == 200
     await check()
     assert extract.await_count == 2
@@ -457,5 +554,5 @@ def test_ranges_and_sales_are_recorded():
     )
     assert (history.price_high, history.regular_price, history.promotion) == (2048.0, 1899.0, "Limited Time Offer")
 
-    checks.apply_extraction(item, extraction(price=1899.0), AppSettings())  # the sale ended
+    checks.apply_extraction(item, extraction(price=1899.0), AppSettings())
     assert (item.price_high, item.regular_price, item.promotion) == (None, None, None)

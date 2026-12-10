@@ -1,5 +1,7 @@
 """User-editable settings, stored as strings in the `settings` table."""
 
+import time
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -7,9 +9,25 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models import Setting
+from app.security import decrypt_secret, encrypt_secret
 
 SECRET_MASK = "********"
 SECRET_KEYS = {"ai_api_key"}
+_CACHE_TTL = 30.0
+
+
+@dataclass
+class _SettingsCache:
+    value: "AppSettings | None" = None
+    expires_at: float = 0.0
+
+
+_cache = _SettingsCache()
+
+
+def clear_cache() -> None:
+    _cache.value = None
+    _cache.expires_at = 0.0
 
 
 class AppSettings(BaseModel):
@@ -49,6 +67,9 @@ class AppSettings(BaseModel):
 def _parse(raw: dict[str, Any]) -> AppSettings:
     """Validate stored values, falling back to defaults for any that are invalid."""
     data = {k: v for k, v in raw.items() if k in AppSettings.model_fields}
+    for key in SECRET_KEYS:
+        if isinstance(data.get(key), str):
+            data[key] = decrypt_secret(data[key])
     # Reasoning effort used to apply to OpenAI only, and always; keep thinking on for OpenAI users who chose a level.
     if "ai_thinking" not in raw and raw.get("ai_provider") == "openai":
         data["ai_thinking"] = raw.get("ai_reasoning_effort") in {"low", "medium", "high"}
@@ -60,13 +81,21 @@ def _parse(raw: dict[str, Any]) -> AppSettings:
                 data.pop(error["loc"][0], None)
 
 
-def _serialize(value: Any) -> str:
+def _serialize(key: str, value: Any) -> str:
+    if key in SECRET_KEYS:
+        return encrypt_secret(str(value or ""))
     return str(value).lower() if isinstance(value, bool) else str(value)
 
 
-async def load(db: AsyncSession) -> AppSettings:
+async def load(db: AsyncSession, *, use_cache: bool = True) -> AppSettings:
+    now = time.monotonic()
+    if use_cache and _cache.value is not None and now < _cache.expires_at:
+        return _cache.value
     rows = await db.execute(select(Setting.key, Setting.value))
-    return _parse(dict(rows.all()))
+    parsed = _parse({k: v for k, v in rows.all() if not k.startswith("_")})
+    _cache.value = parsed
+    _cache.expires_at = now + _CACHE_TTL
+    return parsed
 
 
 def merge(current: AppSettings, changes: dict[str, Any]) -> AppSettings:
@@ -76,11 +105,24 @@ def merge(current: AppSettings, changes: dict[str, Any]) -> AppSettings:
 
 async def save(db: AsyncSession, changes: dict[str, Any]) -> AppSettings:
     """Validate and persist a partial update. Raises ValidationError on bad input."""
-    updated = merge(await load(db), changes)
+    updated = merge(await load(db, use_cache=False), changes)
     for key in _unmasked(changes).keys() & AppSettings.model_fields.keys():
-        await db.merge(Setting(key=key, value=_serialize(getattr(updated, key))))
+        await db.merge(Setting(key=key, value=_serialize(key, getattr(updated, key))))
     await db.commit()
+    _cache.value = updated
+    _cache.expires_at = time.monotonic() + _CACHE_TTL
     return updated
+
+
+async def get_meta(db: AsyncSession, key: str) -> str | None:
+    meta_key = key if key.startswith("_") else f"_{key}"
+    return await db.scalar(select(Setting.value).where(Setting.key == meta_key))
+
+
+async def set_meta(db: AsyncSession, key: str, value: str) -> None:
+    meta_key = key if key.startswith("_") else f"_{key}"
+    await db.merge(Setting(key=meta_key, value=value))
+    await db.commit()
 
 
 def _unmasked(changes: dict[str, Any]) -> dict[str, Any]:
