@@ -169,9 +169,16 @@ async def check_item(item_id: int, *, jitter: bool = False, force_ai: bool = Fal
     except asyncio.CancelledError:
         await asyncio.shield(_release(item_id))
         raise
-    except Exception:
+    except Exception as exc:
         logger.exception("Check crashed for item %d", item_id)
-        await _release(item_id)
+        try:
+            async with database.SessionLocal() as db:
+                settings = await app_settings.load(db)
+            await _record_failure(item_id, f"Check failed: {describe(exc)}", "check_failed", settings)
+            metrics.inc("checks_failed")
+        except Exception:
+            logger.exception("Failed to record crash for item %d", item_id)
+            await _release(item_id)
     finally:
         metrics.observe_duration(time.monotonic() - started)
         events.bus.publish("item.updated", {"id": item_id})
@@ -305,6 +312,7 @@ async def _check(item_id: int, force_ai: bool = False) -> None:
             page_text=capture.text[: settings.text_context_length] if settings.text_context_enabled else None,
             custom_prompt=item.custom_prompt,
             last_price=item.current_price,
+            item_name=item.name or scraper.product_name(capture.title),
             crop_box=ai.parse_crop_box(item.crop_box),
         )
     except Exception as exc:

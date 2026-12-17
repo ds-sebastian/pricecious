@@ -35,7 +35,8 @@ PROMPT = """Extract the product's price and stock status from the screenshot.
 Ignore popups, cookie banners and signup offers that cover part of the page; read the product details behind them.
 
 PRICE
-- Use the main current price of this product. Ignore prices of other products.
+- Use the main current price of this product. Ignore prices of other, recommended, or "best seller" products.
+- If this product has no price shown (e.g. sold out), return null rather than picking a price from another product.
 - If a price range is shown (e.g. options not yet chosen), use the lowest as price and the highest as price_high.
 - If a crossed-out, "was" or original price is shown, put its lowest value in regular_price.
 - Return plain numbers without currency symbols, or null.
@@ -299,10 +300,18 @@ def relevant_text(text: str, limit: int = TEXT_CONTEXT_CHARS, window: int = 100)
 
 
 def build_prompt(
-    url: str, page_text: str | None = None, custom_prompt: str | None = None, last_price: float | None = None
+    url: str,
+    page_text: str | None = None,
+    custom_prompt: str | None = None,
+    last_price: float | None = None,
+    item_name: str | None = None,
 ) -> str:
     currency = infer_currency(url)
     sections = [PROMPT.format(currency=currency)]
+    if item_name and (cleaned_name := " ".join(item_name.split())):
+        sections.append(
+            f"Target product: {cleaned_name} (extract only this product's price and stock; ignore unrelated products)."
+        )
     if last_price is not None:
         sections.append(f"Previously seen price: {last_price:.2f} (context only; report what the page shows now).")
     if page_text:
@@ -679,11 +688,12 @@ async def ask_detailed(
     page_text: str | None = None,
     custom_prompt: str | None = None,
     last_price: float | None = None,
+    item_name: str | None = None,
     crop_box: tuple[float, float, float, float] | None = None,
 ) -> AIResponse:
     """Send the screenshot and prompt to the model and return reply content plus token/cost usage."""
     image = await asyncio.to_thread(_encode_image, screenshot, crop_box)
-    prompt = build_prompt(url, page_text, custom_prompt, last_price)
+    prompt = build_prompt(url, page_text, custom_prompt, last_price, item_name=item_name)
     response = await _call_model(prompt, image, settings, json_mode=True)
     if not response.content.strip():
         logger.warning("%s returned an empty response in JSON mode; retrying without it", settings.ai_model)
@@ -709,6 +719,7 @@ async def ask(
     page_text: str | None = None,
     custom_prompt: str | None = None,
     last_price: float | None = None,
+    item_name: str | None = None,
     crop_box: tuple[float, float, float, float] | None = None,
 ) -> str:
     """Send the screenshot and prompt to the model and return its raw reply."""
@@ -720,6 +731,7 @@ async def ask(
             page_text=page_text,
             custom_prompt=custom_prompt,
             last_price=last_price,
+            item_name=item_name,
             crop_box=crop_box,
         )
     ).content
