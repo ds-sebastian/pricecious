@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Sold-out product pages that hide their own price (such as Woot offers) no longer auto-scroll down to bottom "Best sellers" / related-product carousels and extract an unrelated item's price. `smart_scroll_pixels` also no longer scrolls past a matched CSS selector or already-visible price/sold-out status.
+- Browser-rendered DOM extraction now collects Schema.org `itemprop` microdata (`price`, `priceCurrency`, `availability`) alongside JSON-LD and OpenGraph tags.
+- Vision extraction prompts now include the tracked product's name and explicitly instruct the model to ignore recommended/unrelated products and return `null` when the target product shows no price.
+- Unexpected check crashes (such as screenshot write `PermissionError`s) now record a check failure (`check_failed`) with backoff instead of silently looping every minute with no UI error.
+- Docker startup now pins the `pricecious` user to UID `100` / GID `101`, repairs ownership on `/app/data` and `/app/screenshots` for existing root-owned bind mounts (with optional `PUID`/`PGID` overrides), and drops privileges via `setpriv` before starting the app.
+
 ## [0.4.0] - 2026-12-10
 
 ### Added

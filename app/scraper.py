@@ -104,27 +104,69 @@ PREPARE_PAGE_JS = """({ selector, scrollPixels }) => {
     }
 
     let scrolled = false;
+    let anchored = false;
     if (selector) {
         try {
             const target = document.querySelector(selector);
-            if (target) { target.scrollIntoView({ block: "center", inline: "nearest" }); scrolled = true; }
+            if (target) {
+                target.scrollIntoView({ block: "center", inline: "nearest" });
+                scrolled = true;
+                anchored = true;
+            }
         } catch {}
     }
-    if (!scrolled) {
+    if (!anchored) {
+        const nonProductSel = "footer, aside, nav, header, [class*=recommend i], [class*=related i],"
+            + " [class*=bestseller i], [class*=best-seller i], [class*=carousel i], [class*=similar i],"
+            + " [class*=sponsored i], [class*=also-bought i], [class*=cross-sell i], [class*=upsell i],"
+            + " [id*=recommend i], [id*=related i], [id*=bestseller i], [id*=best-seller i], [id*=footer i]";
+        const isNonProduct = (el) => {
+            try { return !!el.closest(nonProductSel); } catch { return false; }
+        };
+        const isVisible = (el) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            return r.width > 0 && r.height > 0 && st.display !== "none" && st.visibility !== "hidden" ? r : null;
+        };
+        const inViewport = (r) => r.top >= 0 && r.bottom <= innerHeight;
         const priceRe = /([$\u20ac\u00a3])\\s*[0-9,]+\\.?[0-9]{0,2}/;
+        const soldOutRe = /\\b(?:sold out|out of stock|currently unavailable|unavailable)\\b/i;
+        const maxScanY = Math.max(innerHeight * 1.5, 1400);
+
+        let belowFoldPrice = null;
         for (const el of document.querySelectorAll("span, div, p, b, strong, ins")) {
             const txt = (el.innerText || "").trim();
-            if (txt.length > 0 && txt.length < 40 && priceRe.test(txt)) {
-                const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                    el.scrollIntoView({ block: "center", inline: "nearest" });
-                    scrolled = true;
+            if (txt.length > 0 && txt.length < 40 && priceRe.test(txt) && !isNonProduct(el)) {
+                const r = isVisible(el);
+                if (!r) continue;
+                if (inViewport(r)) {
+                    anchored = true;
                     break;
+                }
+                if (!belowFoldPrice && r.top > 0 && r.top + scrollY <= maxScanY) {
+                    belowFoldPrice = el;
                 }
             }
         }
+        if (!anchored) {
+            for (const el of document.querySelectorAll("button, a, span, div, p, b, strong")) {
+                const txt = (el.innerText || "").trim();
+                if (txt.length > 0 && txt.length < 60 && soldOutRe.test(txt) && !isNonProduct(el)) {
+                    const r = isVisible(el);
+                    if (r && inViewport(r)) {
+                        anchored = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!anchored && belowFoldPrice) {
+            belowFoldPrice.scrollIntoView({ block: "center", inline: "nearest" });
+            scrolled = true;
+            anchored = true;
+        }
     }
-    if (scrollPixels) { window.scrollBy(0, scrollPixels); scrolled = true; }
+    if (!anchored && scrollPixels) { window.scrollBy(0, scrollPixels); scrolled = true; }
     return { acted: acted || scrolled };
 }"""
 
@@ -147,7 +189,15 @@ EXTRACT_PAGE_JS = """(selector) => {
         const val = (m.getAttribute("content") || "").trim();
         if (key && val && !(key in metaTags)) metaTags[key] = val;
     }
-    return { text, title, selectorText, jsonLdScripts, metaTags };
+    const microdata = {};
+    for (const prop of ["price", "priceCurrency", "availability"]) {
+        const node = document.querySelector(`[itemprop="${prop}"]`);
+        if (node) {
+            const val = (node.getAttribute("content") || node.getAttribute("href") || node.textContent || "").trim();
+            if (val) microdata[prop] = val;
+        }
+    }
+    return { text, title, selectorText, jsonLdScripts, metaTags, microdata };
 }"""
 
 BLOCKED_TRACKER_DOMAINS = {
@@ -457,6 +507,7 @@ async def _run_page_capture(
         url=url,
         jsonld_scripts=page_data.get("jsonLdScripts") or [],
         meta_tags=page_data.get("metaTags") or {},
+        microdata=page_data.get("microdata") or {},
         selector_text=selector_text,
         page_text=text,
     )

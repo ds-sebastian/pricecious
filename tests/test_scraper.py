@@ -218,3 +218,68 @@ async def test_network_guard_blocks_trackers_fonts_media_and_allows_public():
 )
 def test_product_name_from_page_title(title, name):
     assert scraper.product_name(title) == name
+
+
+async def test_run_page_capture_passes_dom_microdata(png):
+    import asyncio
+    import base64
+
+    client = MagicMock()
+
+    async def fake_send(method, params=None, *, session_id=None, timeout=None):
+        if method == "Page.navigate":
+            return {}
+        if method == "Page.captureScreenshot":
+            return {"data": base64.b64encode(png).decode()}
+        if method == "Runtime.evaluate":
+            expr = (params or {}).get("expression", "")
+            if "jsonLdScripts" in expr:
+                return {
+                    "result": {
+                        "value": {
+                            "text": "OXO Shower Caddy Sold Out",
+                            "title": "OXO Good Grip Aluminum Pole Corner Shower Caddy",
+                            "selectorText": "",
+                            "jsonLdScripts": [],
+                            "metaTags": {},
+                            "microdata": {
+                                "price": "$119.99",
+                                "priceCurrency": "USD",
+                                "availability": "http://schema.org/OutOfStock",
+                            },
+                        }
+                    }
+                }
+            return {"result": {"value": {"acted": False}}}
+        return {}
+
+    client.send = AsyncMock(side_effect=fake_send)
+    dom_loaded, quiet = asyncio.Event(), asyncio.Event()
+    dom_loaded.set()
+    quiet.set()
+
+    cap = await scraper._run_page_capture(
+        client,
+        "sess-1",
+        "https://home.woot.com/offers/oxo",
+        selector=None,
+        scroll_pixels=350,
+        timeout_ms=5000,
+        dom_loaded=dom_loaded,
+        quiet_event=quiet,
+    )
+
+    assert "itemprop" in scraper.EXTRACT_PAGE_JS
+    assert cap.structured is not None
+    assert cap.structured_method == "microdata"
+    assert cap.structured.price == 119.99
+    assert cap.structured.currency == "USD"
+    assert cap.structured.in_stock is False
+
+
+def test_prepare_page_js_avoids_scrolling_to_footer_prices():
+    js = scraper.PREPARE_PAGE_JS
+    assert "if (!anchored && scrollPixels)" in js
+    assert "sold out" in js
+    assert "bestseller" in js and "footer" in js
+    assert "maxScanY" in js

@@ -556,3 +556,39 @@ def test_ranges_and_sales_are_recorded():
 
     checks.apply_extraction(item, extraction(price=1899.0), AppSettings())
     assert (item.price_high, item.regular_price, item.promotion) == (None, None, None)
+
+
+async def test_unexpected_crash_records_failure_and_prevents_tight_loop(db, claimed_item, png, monkeypatch):
+    monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "page text")))
+    monkeypatch.setattr(
+        checks,
+        "_save_screenshot",
+        AsyncMock(side_effect=PermissionError(13, "Permission denied", "screenshots/item_1.tmp")),
+    )
+
+    await checks.check_item(claimed_item.id)
+
+    await db.refresh(claimed_item)
+    assert claimed_item.is_refreshing is False
+    assert claimed_item.error_type == "check_failed"
+    assert "Permission denied" in (claimed_item.last_error or "")
+    assert claimed_item.consecutive_failures == 1
+    assert claimed_item.last_checked is not None
+    assert await checks.claim_due(db, AppSettings(refresh_interval_minutes=60)) == []
+
+
+async def test_check_passes_item_name_to_ai(db, claimed_item, png, monkeypatch):
+    monkeypatch.setattr(checks.extract_http, "fetch_structured", AsyncMock(return_value=None))
+    monkeypatch.setattr(checks.scraper, "capture", AsyncMock(return_value=Capture(png, "text", "Title | Store")))
+    extract_mock = AsyncMock(return_value=(extraction(price=99.0), AIUsage()))
+    monkeypatch.setattr(checks.ai, "extract_detailed", extract_mock)
+    monkeypatch.setattr(checks.notify, "send", AsyncMock())
+
+    await checks.check_item(claimed_item.id)
+    assert extract_mock.await_args.kwargs["item_name"] == "Widget"
+
+    claimed_item.name = None
+    await db.commit()
+    await checks.claim(db, [claimed_item.id])
+    await checks.check_item(claimed_item.id, force_ai=True)
+    assert extract_mock.await_args.kwargs["item_name"] == "Title"

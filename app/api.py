@@ -595,6 +595,7 @@ async def test_ai(data: AITest, db: DB) -> AITestResult:
             page_text=page_text,
             custom_prompt=item.custom_prompt,
             last_price=item.current_price,
+            item_name=item.name,
             crop_box=ai.parse_crop_box(item.crop_box),
         )
     except Exception as exc:

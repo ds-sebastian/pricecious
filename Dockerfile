@@ -13,17 +13,20 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project --python /usr/local/bin/python3
 
 FROM python:3.13-slim
-RUN addgroup --system pricecious && adduser --system --ingroup pricecious --home /app pricecious
+RUN addgroup --system --gid 101 pricecious && adduser --system --uid 100 --ingroup pricecious --home /app pricecious
 WORKDIR /app
 COPY --from=backend /app/.venv /app/.venv
 COPY alembic.ini ./
 COPY app ./app
 COPY --from=frontend /frontend/dist ./static
-RUN mkdir -p /app/data /app/screenshots && chown -R pricecious:pricecious /app/data /app/screenshots
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /app/data /app/screenshots \
+    && chown -R pricecious:pricecious /app/data /app/screenshots
 ENV PATH="/app/.venv/bin:$PATH"
 
-USER pricecious
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+ENTRYPOINT ["docker-entrypoint.sh"]
 CMD ["sh", "-c", "alembic upgrade head && exec granian --interface asgi --host 0.0.0.0 --port 8000 app.main:app"]

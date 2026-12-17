@@ -352,3 +352,13 @@ def test_prompt_covers_popups_ranges_and_promotions():
     prompt = build_prompt("https://example.com")
     for phrase in ("Ignore popups", "price_high", "regular_price", "promotion"):
         assert phrase in prompt
+
+
+def test_prompt_includes_target_product_name_and_null_price_rule():
+    prompt = build_prompt(
+        "https://home.woot.com/offers/oxo",
+        item_name="  OXO Good Grip   Shower Caddy ",
+    )
+    assert "Target product: OXO Good Grip Shower Caddy" in prompt
+    assert "ignore unrelated products" in prompt
+    assert "return null" in prompt
