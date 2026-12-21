@@ -14,7 +14,7 @@
 		"gen:api": "tmp=$(mktemp /tmp/pricecious-openapi.XXXXXX.json) && trap 'rm -f \"$tmp\"' EXIT && env -u DATABASE_URL uv run --project .. python -c 'import json; from app.main import app; s=app.openapi(); strip=lambda o: {k: strip(v) for k, v in o.items() if k != \"title\" or not isinstance(v, str)} if isinstance(o, dict) else ([strip(x) for x in o] if isinstance(o, list) else o); print(json.dumps({\"openapi\": s[\"openapi\"], \"info\": s[\"info\"], \"paths\": {}, \"components\": strip(s[\"components\"])}))' > \"$tmp\" && npx openapi-typescript \"$tmp\" -o src/api/schema.d.ts --root-types --root-types-no-schema-prefix --root-types-keep-casing"
 	},
 	"dependencies": {
-		"@tanstack/react-query": "^5.108.7",
+		"@tanstack/react-query": "^5.108.8",
 		"clsx": "^2.1.1",
 		"lucide-react": "^1.90.0",
 		"react": "^19.3.1",
